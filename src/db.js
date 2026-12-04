@@ -77,7 +77,11 @@ export function initSqliteDatabase(dbPath) {
       passed_layers INTEGER NOT NULL,
       failed_layers INTEGER NOT NULL,
       layer_results_json TEXT NOT NULL,
-      telemetry_json TEXT NOT NULL
+      telemetry_json TEXT NOT NULL,
+      review_status TEXT,
+      reviewed_at TEXT,
+      review_note TEXT,
+      original_verdict TEXT
     );
 
     CREATE TABLE IF NOT EXISTS graph_nodes (
@@ -131,6 +135,14 @@ export function initSqliteDatabase(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_email_otps_ip ON email_otps(ip);
     CREATE INDEX IF NOT EXISTS idx_email_otps_created ON email_otps(created_at_ms);
   `);
+
+  // Idempotent migration for existing local SQLite databases
+  const voteCols = new Set(db.prepare('PRAGMA table_info(votes)').all().map((c) => c.name));
+  if (!voteCols.has('review_status')) db.exec('ALTER TABLE votes ADD COLUMN review_status TEXT;');
+  if (!voteCols.has('reviewed_at')) db.exec('ALTER TABLE votes ADD COLUMN reviewed_at TEXT;');
+  if (!voteCols.has('review_note')) db.exec('ALTER TABLE votes ADD COLUMN review_note TEXT;');
+  if (!voteCols.has('original_verdict')) db.exec('ALTER TABLE votes ADD COLUMN original_verdict TEXT;');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_votes_review_status ON votes(review_status);');
 
   const existing = db.prepare('SELECT value FROM settings WHERE key = ?').get('app_settings');
   if (!existing) {
@@ -379,8 +391,9 @@ export function createDbRepo(db) {
           ip, subnet, device_hash, canvas_hash, webgl_hash, audio_hash,
           storage_token, cookie_token, verdict, user_visible_result,
           risk_score, risk_threshold, primary_blocking_layer, blocking_reason,
-          passed_layers, failed_layers, layer_results_json, telemetry_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          passed_layers, failed_layers, layer_results_json, telemetry_json,
+          review_status, reviewed_at, review_note, original_verdict
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const res = stmt.run(
         vote.createdAt,
@@ -406,7 +419,11 @@ export function createDbRepo(db) {
         vote.passedLayers,
         vote.failedLayers,
         JSON.stringify(vote.layerResults),
-        JSON.stringify(vote.telemetry)
+        JSON.stringify(vote.telemetry),
+        vote.reviewStatus ?? null,
+        vote.reviewedAt ?? null,
+        vote.reviewNote ?? null,
+        vote.originalVerdict ?? null
       );
       return Number(res.lastInsertRowid);
     },
@@ -455,7 +472,9 @@ export function createDbRepo(db) {
 
       if (verdict && verdict !== 'all') {
         if (verdict === 'blocked') {
-          where.push("verdict IN ('silent_blocked', 'hard_blocked')");
+          where.push("verdict IN ('silent_blocked', 'hard_blocked', 'manual_rejected')");
+        } else if (verdict === 'manually_approved') {
+          where.push("review_status = 'approved'");
         } else {
           where.push('verdict = ?');
           params.push(verdict);
@@ -490,8 +509,77 @@ export function createDbRepo(db) {
       return row ? hydrateVoteRow(row) : null;
     },
 
+    async reviewVote(id, { decision, note = '' }) {
+      const existing = db.prepare('SELECT * FROM votes WHERE id = ?').get(id);
+      if (!existing) return null;
+
+      const originalVerdict = existing.original_verdict || existing.verdict;
+      const cleanNote = typeof note === 'string' && note.trim() ? note.trim().slice(0, 500) : null;
+      const nowIso = new Date().toISOString();
+
+      let nextVerdict = existing.verdict;
+      let nextReviewStatus = existing.review_status;
+      let nextReviewedAt = nowIso;
+
+      if (decision === 'approve') {
+        nextVerdict = 'accepted';
+        nextReviewStatus = 'approved';
+      } else if (decision === 'reject') {
+        nextVerdict = 'manual_rejected';
+        nextReviewStatus = 'rejected';
+      } else if (decision === 'reset_pending') {
+        nextVerdict = 'manual_review';
+        nextReviewStatus = 'pending';
+        nextReviewedAt = null;
+      }
+
+      db.prepare(
+        `UPDATE votes
+         SET verdict = ?, review_status = ?, reviewed_at = ?, review_note = ?, original_verdict = ?
+         WHERE id = ?`
+      ).run(nextVerdict, nextReviewStatus, nextReviewedAt, cleanNote, originalVerdict, id);
+
+      return this.getVoteById(id);
+    },
+
+    async deleteVoteById(id) {
+      const existing = db.prepare('SELECT id, raw_email, canonical_email FROM votes WHERE id = ?').get(id);
+      if (!existing) return { deleted: false };
+
+      const touchedEdges = db.prepare('SELECT source, target FROM graph_edges WHERE vote_id = ?').all(id);
+      const candidateNodes = [...new Set(touchedEdges.flatMap((e) => [e.source, e.target]).filter(Boolean))];
+
+      db.prepare('DELETE FROM graph_edges WHERE vote_id = ?').run(id);
+      db.prepare('DELETE FROM votes WHERE id = ?').run(id);
+
+      if (candidateNodes.length > 0) {
+        const placeholders = candidateNodes.map(() => '?').join(', ');
+        db.prepare(
+          `DELETE FROM graph_nodes
+           WHERE id IN (${placeholders})
+             AND NOT EXISTS (
+               SELECT 1 FROM graph_edges
+               WHERE source = graph_nodes.id OR target = graph_nodes.id
+             )`
+        ).run(...candidateNodes);
+      }
+
+      if (existing.canonical_email) {
+        db.prepare('DELETE FROM email_otps WHERE canonical_email = ?').run(existing.canonical_email);
+      }
+
+      return {
+        deleted: true,
+        id: Number(existing.id),
+        rawEmail: existing.raw_email,
+        canonicalEmail: existing.canonical_email,
+      };
+    },
+
     async getStats() {
-      const rows = db.prepare('SELECT verdict, risk_score, primary_blocking_layer, layer_results_json FROM votes').all();
+      const rows = db
+        .prepare('SELECT verdict, review_status, risk_score, primary_blocking_layer, layer_results_json, telemetry_json FROM votes')
+        .all();
       return summarizeVoteStats(rows);
     },
 

@@ -40,15 +40,25 @@ export async function runFingerprintLayer({ body, req, repo }) {
   const ua = String(req.headers?.['user-agent'] || '');
 
   // 1. Telemetry presence & completeness
-  if (!fp || typeof fp !== 'object' || (!fp.canvasHash && !fp.webgl && !fp.screen)) {
+  const hashes = computeDeviceHashes(fp);
+  const hasGraphicOrAudio = Boolean(hashes.canvasHash || hashes.webglHash || hashes.audioHash || fp?.fontsHash);
+  const hasValidScreen = Boolean(
+    fp?.screen &&
+      Number.isFinite(Number(fp.screen.width)) &&
+      Number(fp.screen.width) > 0 &&
+      Number.isFinite(Number(fp.screen.height)) &&
+      Number(fp.screen.height) > 0
+  );
+
+  if (!fp || typeof fp !== 'object' || !hashes.deviceHash || (!hasGraphicOrAudio && !hasValidScreen)) {
     rawScore += 45;
     checks.push({
       id: 'fp_presence',
       title: 'Наличие отпечатка ПК и браузера',
       status: 'fail',
       score: 45,
-      detail: 'Клиентский отпечаток отсутствует или неполный (вероятно отключение JS / curl / скрипт)',
-      evidence: { received: Boolean(fp) },
+      detail: 'Клиентский отпечаток отсутствует или пустой (вероятно отключение JS / curl / скрипт)',
+      evidence: { received: Boolean(fp), deviceHash: hashes.deviceHash },
     });
     return {
       id: 'fingerprint',
@@ -58,21 +68,36 @@ export async function runFingerprintLayer({ body, req, repo }) {
     };
   }
 
-  const hashes = computeDeviceHashes(fp);
-
-  checks.push({
-    id: 'fp_presence',
-    title: 'Полнота сигналов отпечатка (Canvas/WebGL/Audio/Fonts)',
-    status: 'pass',
-    score: 0,
-    detail: `Собраны сигналы: Canvas=${hashes.canvasHash ? 'да' : 'нет'}, WebGL=${hashes.webglHash ? 'да' : 'нет'}, Audio=${hashes.audioHash ? 'да' : 'нет'}, Шрифты=${fp.fontsCount ?? 0}`,
-    evidence: {
-      deviceHash: hashes.deviceHash,
-      canvasHash: hashes.canvasHash,
-      webglRenderer: fp.webgl?.renderer || null,
-      fontsCount: fp.fontsCount ?? 0,
-    },
-  });
+  if (!hasGraphicOrAudio) {
+    rawScore += 25;
+    checks.push({
+      id: 'fp_presence',
+      title: 'Полнота сигналов отпечатка (Canvas/WebGL/Audio/Fonts)',
+      status: 'fail',
+      score: 25,
+      detail: 'Отсутствуют все аппаратные сигналы (Canvas, WebGL, Audio, Шрифты) — возможна обрезка телеметрии или антидетект',
+      evidence: {
+        deviceHash: hashes.deviceHash,
+        canvasHash: null,
+        webglRenderer: fp.webgl?.renderer || null,
+        fontsCount: fp.fontsCount ?? 0,
+      },
+    });
+  } else {
+    checks.push({
+      id: 'fp_presence',
+      title: 'Полнота сигналов отпечатка (Canvas/WebGL/Audio/Fonts)',
+      status: 'pass',
+      score: 0,
+      detail: `Собраны сигналы: Canvas=${hashes.canvasHash ? 'да' : 'нет'}, WebGL=${hashes.webglHash ? 'да' : 'нет'}, Audio=${hashes.audioHash ? 'да' : 'нет'}, Шрифты=${fp.fontsCount ?? 0}`,
+      evidence: {
+        deviceHash: hashes.deviceHash,
+        canvasHash: hashes.canvasHash,
+        webglRenderer: fp.webgl?.renderer || null,
+        fontsCount: fp.fontsCount ?? 0,
+      },
+    });
+  }
 
   // 2. Automation / WebDriver / Headless / Prototype tampering detection
   const auto = fp.automation || {};
@@ -97,6 +122,8 @@ export async function runFingerprintLayer({ body, req, repo }) {
       autoFlags.push(`Конфликт ОС: UA=Windows, platform=${fp.hardware.platform}`);
     } else if (/mac os x|macintosh/i.test(ua) && (plat.includes('win') || plat.includes('linux'))) {
       autoFlags.push(`Конфликт ОС: UA=macOS, platform=${fp.hardware.platform}`);
+    } else if (/linux/i.test(ua) && !/android/i.test(ua) && (plat.includes('win') || plat.includes('mac'))) {
+      autoFlags.push(`Конфликт ОС: UA=Linux, platform=${fp.hardware.platform}`);
     }
   }
 

@@ -67,13 +67,21 @@ export const SUSPICIOUS_ASN_KEYWORDS = [
 export function normalizeIp(rawIp) {
   if (!rawIp || typeof rawIp !== 'string') return '0.0.0.0';
   let ip = rawIp.trim();
+  // Strip bracketed IPv6 with optional port: [::1]:8080 or [2001:db8::1]
+  const bracketMatch = ip.match(/^\[([^\]]+)\](?::\d+)?$/);
+  if (bracketMatch) {
+    ip = bracketMatch[1];
+  }
   // Strip port if IPv4:port
   if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(ip)) {
     ip = ip.split(':')[0];
   }
-  // Strip IPv4-mapped IPv6 prefix
-  if (ip.startsWith('::ffff:')) {
+  // Strip IPv4-mapped IPv6 prefix (case-insensitive)
+  if (/^::ffff:/i.test(ip)) {
     ip = ip.slice(7);
+  }
+  if (ip.includes(':')) {
+    ip = ip.toLowerCase();
   }
   return ip;
 }
@@ -105,7 +113,13 @@ export function matchIpv4Cidr(ip, cidr) {
 
 export function isLoopbackOrPrivate(ip) {
   const clean = normalizeIp(ip);
-  if (clean === '::1' || clean === 'localhost' || clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) {
+  if (
+    clean === '::1' ||
+    clean === '::' ||
+    clean === '0.0.0.0' ||
+    clean === 'localhost' ||
+    (clean.includes(':') && (clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')))
+  ) {
     return true;
   }
   const privateCidrs = ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16'];
@@ -125,6 +139,18 @@ export function classifyIpLocal(rawIp) {
   return { ip, category: 'residential_or_unknown', label: 'Standard / Unknown Network', matchedCidr: null };
 }
 
+function expandIpv6Groups(ip) {
+  const clean = ip.split('%')[0];
+  if (clean.includes('::')) {
+    const [leftRaw, rightRaw] = clean.split('::');
+    const left = leftRaw ? leftRaw.split(':').filter(Boolean) : [];
+    const right = rightRaw ? rightRaw.split(':').filter(Boolean) : [];
+    const missing = Math.max(0, 8 - (left.length + right.length));
+    return [...left, ...Array(missing).fill('0'), ...right].slice(0, 8);
+  }
+  return clean.split(':').slice(0, 8);
+}
+
 export function extractSubnet(rawIp) {
   const ip = normalizeIp(rawIp);
   if (ipv4ToInt(ip) !== null) {
@@ -132,8 +158,11 @@ export function extractSubnet(rawIp) {
     return `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
   }
   if (ip.includes(':')) {
-    const segs = ip.split(':').filter(Boolean);
-    return `${segs.slice(0, 3).join(':') || '::'}::/48`;
+    const groups = expandIpv6Groups(ip).map((g) => g.replace(/^0+/, '') || '0');
+    if (groups.length >= 3) {
+      return `${groups[0]}:${groups[1]}:${groups[2]}::/48`;
+    }
+    return `${ip}/48`;
   }
   return `${ip}/32`;
 }

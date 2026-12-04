@@ -11,6 +11,7 @@ const voteBtnLabel = document.getElementById('vote-btn-label');
 const feedbackEl = document.getElementById('form-feedback');
 const successPanel = document.getElementById('success-panel');
 const resultTitle = document.getElementById('result-title');
+const resultDesc = document.getElementById('result-desc');
 const otpStepEl = document.getElementById('otp-step');
 const otpCodeInput = document.getElementById('otp-code');
 const otpTargetEmailEl = document.getElementById('otp-target-email');
@@ -436,6 +437,11 @@ form.addEventListener('submit', async (event) => {
     if (res.ok && data.accepted) {
       form.hidden = true;
       resultTitle.textContent = data.message || 'Ваш голос принят';
+      if (resultDesc) {
+        resultDesc.textContent = data.pendingReview
+          ? 'Голос отправлен на дополнительную проверку администратором и будет учтён после подтверждения.'
+          : 'Спасибо за участие в голосовании.';
+      }
       successPanel.hidden = false;
     } else if (data.code === 'wrong_otp_code') {
       // Allow user to retry entering the 6-digit code with a fresh challenge

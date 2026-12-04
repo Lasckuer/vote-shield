@@ -110,11 +110,17 @@ export async function evaluateVoteAttempt({
   const riskScore = Math.min(100, Math.round(totalRawScore * 10) / 10);
   const riskThreshold = Number(settings.riskThreshold ?? 50);
   const flagThreshold = Number(settings.flagThreshold ?? 25);
+  const manualReviewEnabled = settings.manualReviewEnabled !== false;
+
+  const passedLayers = layerResults.filter((l) => l.status === 'passed').length;
+  const failedLayers = layerResults.filter((l) => l.status === 'failed').length;
 
   // Determine verdict & primary blocking layer ("на какой защите не удалось накрутить голос")
   const blocked = riskScore >= riskThreshold;
+  const uncertain = !blocked && (riskScore >= flagThreshold || failedLayers > 0);
   let verdict = 'accepted';
   let userVisibleResult = 'accepted';
+  let reviewStatus = null;
 
   if (blocked) {
     if (settings.blockMode === 'hard_block') {
@@ -124,17 +130,23 @@ export async function evaluateVoteAttempt({
       verdict = 'silent_blocked';
       userVisibleResult = 'accepted'; // Silent block: user still sees "Ваш голос принят"
     }
-  } else if (riskScore >= flagThreshold) {
-    verdict = 'flagged';
-    userVisibleResult = 'accepted';
+  } else if (uncertain) {
+    if (manualReviewEnabled) {
+      verdict = 'manual_review';
+      reviewStatus = 'pending';
+      userVisibleResult = settings.blockMode === 'hard_block' ? 'pending_review' : 'accepted';
+    } else {
+      verdict = 'flagged';
+      userVisibleResult = 'accepted';
+    }
   }
 
-  // Pick the highest-scoring failed/warn layer as primary blocking layer
+  // Pick the highest-scoring failed/warn layer as primary blocking / review trigger layer
   const rankedLayers = [...layerResults]
-    .filter((l) => l.enabled && l.weightedScore > 0)
+    .filter((l) => l.enabled && (l.weightedScore > 0 || l.failedChecks > 0))
     .sort((a, b) => b.weightedScore - a.weightedScore || b.failedChecks - a.failedChecks);
 
-  const primaryLayer = blocked || verdict === 'flagged' ? rankedLayers[0] || null : null;
+  const primaryLayer = blocked || verdict === 'manual_review' || verdict === 'flagged' ? rankedLayers[0] || null : null;
   const primaryBlockingLayer = blocked && primaryLayer ? primaryLayer.id : null;
 
   let blockingReason = null;
@@ -147,9 +159,6 @@ export async function evaluateVoteAttempt({
       ? `[${primaryLayer.title}] ${topFailedCheck.title}: ${topFailedCheck.detail}`
       : `[${primaryLayer.title}] Риск-скор ${primaryLayer.weightedScore}`;
   }
-
-  const passedLayers = layerResults.filter((l) => l.status === 'passed').length;
-  const failedLayers = layerResults.filter((l) => l.status === 'failed').length;
 
   const nowMs = Date.now();
   const finalParsedEmail = emailGraphRaw.context.parsed;
@@ -170,6 +179,10 @@ export async function evaluateVoteAttempt({
     storageToken: storageRaw.context.storageToken,
     cookieToken: storageRaw.context.cookieToken,
     verdict,
+    originalVerdict: verdict,
+    reviewStatus,
+    reviewedAt: null,
+    reviewNote: null,
     userVisibleResult,
     riskScore,
     riskThreshold,

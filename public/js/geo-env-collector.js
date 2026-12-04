@@ -13,7 +13,7 @@ function extractIpFromCandidate(candidateLine) {
   return { ip, type, mdns: false };
 }
 
-function probeWebRtcIps(timeoutMs = 550) {
+function probeWebRtcIps(timeoutMs = 1500) {
   return new Promise((resolve) => {
     const RTCPeer = window.RTCPeerConnection || window.webkitRTCPeerConnection;
     if (!RTCPeer) {
@@ -45,7 +45,12 @@ function probeWebRtcIps(timeoutMs = 550) {
     const timer = setTimeout(finish, timeoutMs);
 
     try {
-      pc = new RTCPeer({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+      pc = new RTCPeer({
+        iceServers: [
+          { urls: 'stun:stun.l.google.com:19302' },
+          { urls: 'stun:stun.cloudflare.com:3478' },
+        ],
+      });
       pc.createDataChannel('vs');
       pc.onicecandidate = (event) => {
         if (!event.candidate) {
@@ -86,7 +91,7 @@ export async function collectGeoEnvSignals() {
     resolved = {};
   }
 
-  const webrtc = await probeWebRtcIps(550);
+  const webrtc = await probeWebRtcIps(1500);
 
   return {
     timezone: resolved.timeZone || '',

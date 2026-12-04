@@ -88,6 +88,10 @@
             <span class="kpi-label">Принято (чистых)</span>
             <strong class="kpi-value" id="kpi-accepted">0</strong>
           </article>
+          <button type="button" class="kpi-card kpi-review" id="kpi-review-card" title="Показать голоса, ожидающие ручной проверки">
+            <span class="kpi-label">На ручной проверке</span>
+            <strong class="kpi-value" id="kpi-review">0</strong>
+          </button>
           <article class="kpi-card kpi-warn">
             <span class="kpi-label">Тихая блокировка</span>
             <strong class="kpi-value" id="kpi-silent">0</strong>
@@ -125,9 +129,12 @@
             <div class="filters">
               <select id="filter-verdict" aria-label="Фильтр по вердикту">
                 <option value="all">Все вердикты</option>
+                <option value="manual_review">На ручной проверке</option>
                 <option value="blocked">Все заблокированные</option>
                 <option value="silent_blocked">Тихая блокировка</option>
                 <option value="hard_blocked">Явная блокировка</option>
+                <option value="manual_rejected">Отклонённые вручную</option>
+                <option value="manually_approved">Одобренные вручную</option>
                 <option value="flagged">Подозрительные (флаг)</option>
                 <option value="accepted">Принятые</option>
               </select>
@@ -179,7 +186,7 @@
               </div>
               <div class="graph-legend">
                 <span class="leg"><i class="dot dot-email-ok"></i>Email (принят)</span>
-                <span class="leg"><i class="dot dot-email-flag"></i>Email (флаг)</span>
+                <span class="leg"><i class="dot dot-email-flag"></i>Email (проверка/флаг)</span>
                 <span class="leg"><i class="dot dot-email-block"></i>Email (блок)</span>
                 <span class="leg"><i class="dot dot-ip"></i>IP</span>
                 <span class="leg"><i class="dot dot-device"></i>ПК/Отпечаток</span>
@@ -258,7 +265,7 @@
                 <input type="number" id="set-riskThreshold" min="10" max="100" step="1">
               </div>
               <div class="form-row">
-                <label for="set-flagThreshold">Порог флага (подозрительный голос)</label>
+                <label for="set-flagThreshold">Порог ручной проверки / флага (5–95)</label>
                 <input type="number" id="set-flagThreshold" min="5" max="95" step="1">
               </div>
             </div>
@@ -284,6 +291,10 @@
             </div>
 
             <div class="checkbox-stack">
+              <label class="toggle-inline">
+                <input type="checkbox" id="set-manualReviewEnabled">
+                <span>Ручная проверка при неуверенности защиты (если риск в серой зоне или провален хотя бы 1 слой ниже порога блока)</span>
+              </label>
               <label class="toggle-inline">
                 <input type="checkbox" id="set-strictCrossChecks">
                 <span>Жёсткие кросс-проверки (повторный IP и повторная связка гео+окружения для разных почт = провал)</span>
@@ -469,6 +480,18 @@
     <form method="dialog" class="dialog-actions">
       <button type="submit" value="cancel" class="btn btn-secondary" autofocus>Отмена</button>
       <button type="submit" value="confirm" class="btn btn-danger">Удалить всё</button>
+    </form>
+  </dialog>
+
+  <!-- Native Modal Dialog: Confirm Single Vote Deletion -->
+  <dialog id="delete-vote-dialog" aria-labelledby="delete-vote-dialog-title" class="confirm-dialog">
+    <h1 id="delete-vote-dialog-title">Удалить выбранный голос?</h1>
+    <p id="delete-vote-dialog-desc" class="panel-sub">
+      Запись голоса и все его связи в графе будут удалены. После этого с данного email, устройства и IP можно пройти проверку заново.
+    </p>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="btn btn-secondary" autofocus>Отмена</button>
+      <button type="submit" value="confirm" class="btn btn-danger">Удалить голос</button>
     </form>
   </dialog>
 

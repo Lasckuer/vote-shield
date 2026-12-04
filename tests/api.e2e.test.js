@@ -554,3 +554,201 @@ test('E2E 6-digit Email OTP flow, SMTP settings masking, test-email, wrong-code 
     await srv.repo.close();
   }
 });
+
+test('E2E Manual Review workflow (approve/reject/reset_pending) and Single Vote Deletion with full graph/defense cleanup for re-testing', async () => {
+  const sentEmails = [];
+  const mockMailTransport = {
+    sendMail: async (mail) => {
+      sentEmails.push(mail);
+      return { messageId: `mock-${sentEmails.length}` };
+    },
+  };
+
+  const srv = await startServer({
+    port: 0,
+    dbPath: ':memory:',
+    adminPassword: 'review-admin-password',
+    dnsResolver: mockDnsOk,
+    mailTransport: mockMailTransport,
+  });
+
+  try {
+    const loginRes = await fetch(`${srv.url}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'review-admin-password' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const adminCookie = extractCookieHeader(loginRes);
+
+    await fetch(`${srv.url}/api/admin/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ powDifficulty: 2, manualReviewEnabled: true, blockMode: 'hard_block' }),
+    });
+
+    // 1. Submit an uncertain vote (GeoIP mismatch = 32 -> manual_review) in hard_block mode
+    const ch1Res = await fetch(`${srv.url}/api/challenge`, {
+      headers: { ...BROWSER_HEADERS, 'X-Forwarded-For': '198.18.95.1' },
+    });
+    const cookie1 = extractCookieHeader(ch1Res);
+    const ch1 = await ch1Res.json();
+
+    const payload1 = makeHumanPayload(ch1, { email: 'review.candidate@example.com' });
+    const vote1Res = await fetch(`${srv.url}/api/vote`, {
+      method: 'POST',
+      headers: {
+        ...BROWSER_HEADERS,
+        'Content-Type': 'application/json',
+        Cookie: cookie1,
+        'X-Forwarded-For': '198.18.95.1',
+        'X-Vercel-IP-Country': 'US',
+        'X-Vercel-IP-Timezone': 'America%2FNew_York',
+      },
+      body: JSON.stringify(payload1),
+    });
+    assert.equal(vote1Res.status, 200);
+    const vote1Body = await vote1Res.json();
+    assert.equal(vote1Body.pendingReview, true);
+
+    // Verify stats and filter for manual_review
+    const stats1 = await (await fetch(`${srv.url}/api/admin/stats`, { headers: { Cookie: adminCookie } })).json();
+    assert.equal(stats1.stats.manualReview, 1);
+
+    const queue1 = await (
+      await fetch(`${srv.url}/api/admin/attempts?verdict=manual_review`, { headers: { Cookie: adminCookie } })
+    ).json();
+    assert.equal(queue1.total, 1);
+    const voteId = queue1.items[0].id;
+    assert.equal(queue1.items[0].reviewStatus, 'pending');
+
+    // 2. Admin approves manually with a note
+    const approveRes = await fetch(`${srv.url}/api/admin/attempts/${voteId}/review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ decision: 'approve', note: 'Подтверждён лично' }),
+    });
+    assert.equal(approveRes.status, 200);
+    const approvedData = await approveRes.json();
+    assert.equal(approvedData.attempt.verdict, 'accepted');
+    assert.equal(approvedData.attempt.reviewStatus, 'approved');
+    assert.equal(approvedData.attempt.originalVerdict, 'manual_review');
+    assert.equal(approvedData.attempt.reviewNote, 'Подтверждён лично');
+
+    const manuallyApprovedList = await (
+      await fetch(`${srv.url}/api/admin/attempts?verdict=manually_approved`, { headers: { Cookie: adminCookie } })
+    ).json();
+    assert.equal(manuallyApprovedList.total, 1);
+
+    // 3. Admin rejects manually -> verdict becomes manual_rejected and counts as blocked
+    const rejectRes = await fetch(`${srv.url}/api/admin/attempts/${voteId}/review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ decision: 'reject', note: 'Подозрительный VPN' }),
+    });
+    assert.equal(rejectRes.status, 200);
+    const rejectedData = await rejectRes.json();
+    assert.equal(rejectedData.attempt.verdict, 'manual_rejected');
+    assert.equal(rejectedData.attempt.reviewStatus, 'rejected');
+
+    const statsAfterReject = await (await fetch(`${srv.url}/api/admin/stats`, { headers: { Cookie: adminCookie } })).json();
+    assert.equal(statsAfterReject.stats.manualRejected, 1);
+    assert.equal(statsAfterReject.stats.totalBlocked, 1);
+
+    // 4. Admin resets back to pending
+    const resetReviewRes = await fetch(`${srv.url}/api/admin/attempts/${voteId}/review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ decision: 'reset_pending' }),
+    });
+    assert.equal(resetReviewRes.status, 200);
+    const resetReviewData = await resetReviewRes.json();
+    assert.equal(resetReviewData.attempt.verdict, 'manual_review');
+    assert.equal(resetReviewData.attempt.reviewStatus, 'pending');
+
+    // Invalid decision returns 400
+    const badDecision = await fetch(`${srv.url}/api/admin/attempts/${voteId}/review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ decision: 'invalid_action' }),
+    });
+    assert.equal(badDecision.status, 400);
+
+    // 5. Delete single vote and confirm graph + all 6 layers are completely cleared for clean re-testing!
+    const delRes = await fetch(`${srv.url}/api/admin/attempts/${voteId}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(delRes.status, 200);
+    const delData = await delRes.json();
+    assert.equal(delData.ok, true);
+    assert.equal(delData.deletedId, voteId);
+
+    // Deleting again returns 404
+    const delAgain = await fetch(`${srv.url}/api/admin/attempts/${voteId}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(delAgain.status, 404);
+
+    // Graph must have 0 orphan nodes/edges left
+    const graphAfterDel = await (await fetch(`${srv.url}/api/admin/graph`, { headers: { Cookie: adminCookie } })).json();
+    assert.equal(graphAfterDel.nodes.length, 0);
+    assert.equal(graphAfterDel.edges.length, 0);
+
+    // Re-voting with the EXACT same email, IP, fingerprint, storage, and cookie now passes all 6 layers with 0 risk!
+    const ch2Res = await fetch(`${srv.url}/api/challenge`, {
+      headers: { ...BROWSER_HEADERS, Cookie: cookie1, 'X-Forwarded-For': '198.18.95.1' },
+    });
+    const ch2 = await ch2Res.json();
+    const reVoteRes = await fetch(`${srv.url}/api/vote`, {
+      method: 'POST',
+      headers: {
+        ...BROWSER_HEADERS,
+        'Content-Type': 'application/json',
+        Cookie: cookie1,
+        'X-Forwarded-For': '198.18.95.1',
+      },
+      body: JSON.stringify({
+        ...payload1,
+        challenge: { nonce: ch2.nonce, sig: ch2.sig, solution: solvePowSync(ch2.nonce, ch2.difficulty) },
+      }),
+    });
+    assert.equal(reVoteRes.status, 200);
+
+    const listAfterReVote = await (await fetch(`${srv.url}/api/admin/attempts`, { headers: { Cookie: adminCookie } })).json();
+    assert.equal(listAfterReVote.total, 1);
+    assert.equal(listAfterReVote.items[0].verdict, 'accepted');
+    assert.equal(listAfterReVote.items[0].riskScore, 0);
+    assert.equal(listAfterReVote.items[0].passedLayers, 6);
+
+    // 6. Deleting a vote also clears OTP cooldown for that email so immediate re-verification works
+    await fetch(`${srv.url}/api/admin/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ requireEmailOtp: true, smtpMode: 'smtp', smtpHost: 'smtp.example.org' }),
+    });
+    const otpReq1 = await fetch(`${srv.url}/api/email-otp/request`, {
+      method: 'POST',
+      headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/json', 'X-Forwarded-For': '198.18.95.1' },
+      body: JSON.stringify({ email: 'review.candidate@example.com' }),
+    });
+    assert.equal(otpReq1.status, 200);
+
+    // Delete the vote -> clears email_otps for review.candidate@example.com -> immediate OTP request succeeds!
+    const reVoteId = listAfterReVote.items[0].id;
+    await fetch(`${srv.url}/api/admin/attempts/${reVoteId}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+    const otpReq2 = await fetch(`${srv.url}/api/email-otp/request`, {
+      method: 'POST',
+      headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/json', 'X-Forwarded-For': '198.18.95.1' },
+      body: JSON.stringify({ email: 'review.candidate@example.com' }),
+    });
+    assert.equal(otpReq2.status, 200);
+  } finally {
+    await new Promise((resolve) => srv.server.close(resolve));
+    await srv.repo.close();
+  }
+});

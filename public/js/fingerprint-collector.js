@@ -106,6 +106,7 @@ async function getAudioFingerprint() {
     for (let i = 1000; i < Math.min(channel.length, 3000); i++) {
       sum += Math.abs(channel[i]);
     }
+    if (!Number.isFinite(sum) || sum === 0) return null;
     return (await sha256Hex(sum.toFixed(10))).slice(0, 24);
   } catch {
     return null;

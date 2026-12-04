@@ -238,6 +238,15 @@ export function createVoteRouter({
         });
       }
 
+      if (result.userVisibleResult === 'pending_review') {
+        return res.status(200).json({
+          ok: true,
+          accepted: true,
+          pendingReview: true,
+          message: 'Голос отправлен на проверку',
+        });
+      }
+
       // Note: In silent_block mode, intentionally return the exact same response as an accepted vote.
       return res.status(200).json({
         ok: true,

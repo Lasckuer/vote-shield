@@ -28,6 +28,9 @@ const dialogBody = document.getElementById('dialog-body');
 
 const resetDialog = document.getElementById('reset-dialog');
 const openResetDialogBtn = document.getElementById('open-reset-dialog-btn');
+const deleteVoteDialog = document.getElementById('delete-vote-dialog');
+const deleteVoteDialogDesc = document.getElementById('delete-vote-dialog-desc');
+const kpiReviewCard = document.getElementById('kpi-review-card');
 
 const settingsForm = document.getElementById('settings-form');
 const layersConfigList = document.getElementById('layers-config-list');
@@ -36,6 +39,7 @@ const settingsSavedMsg = document.getElementById('settings-saved-msg');
 let layersMeta = [];
 let activeTab = 'attempts';
 let pollTimer = null;
+let pendingDeleteVote = null; // { id, rawEmail, closeDetailAfter }
 
 // --- Dialog progressive fallback for closedby="any" (modern-web-guidance: dialog) ---
 if (!('closedBy' in HTMLDialogElement.prototype)) {
@@ -58,8 +62,10 @@ attemptDialog.addEventListener('close', () => {
   attemptDialog.returnValue = '';
 });
 
-resetDialog.addEventListener('close', async () => {
-  const action = resetDialog.returnValue;
+let resetActionHandled = false;
+async function handleResetDecision(action) {
+  if (resetActionHandled) return;
+  resetActionHandled = true;
   resetDialog.returnValue = '';
   if (action === 'confirm') {
     try {
@@ -71,7 +77,81 @@ resetDialog.addEventListener('close', async () => {
       // handled by auth redirect or transient network issue
     }
   }
+}
+
+resetDialog.querySelector('form')?.addEventListener('submit', (e) => {
+  handleResetDecision(e.submitter?.value || resetDialog.returnValue || '');
 });
+
+resetDialog.addEventListener('close', () => {
+  const action = resetDialog.returnValue;
+  resetDialog.returnValue = '';
+  handleResetDecision(action);
+});
+
+async function handleDeleteVoteDecision(action) {
+  const target = pendingDeleteVote;
+  if (!target) return;
+  pendingDeleteVote = null;
+  if (deleteVoteDialog) deleteVoteDialog.returnValue = '';
+  if (action === 'confirm') {
+    try {
+      const resp = await apiFetch(`/api/admin/attempts/${target.id}`, { method: 'DELETE' });
+      if (resp?.ok) {
+        if (attemptDialog.open) attemptDialog.close();
+        const inspector = document.getElementById('graph-node-inspector');
+        if (inspector) inspector.hidden = true;
+        await refreshAll();
+      }
+    } catch {
+      // handled by auth redirect or transient network issue
+    }
+  } else if (target.reopenDetailOnCancel && !attemptDialog.open) {
+    setTimeout(() => {
+      if (!attemptDialog.open) attemptDialog.showModal();
+    }, 0);
+  }
+}
+
+if (deleteVoteDialog) {
+  deleteVoteDialog.querySelector('form')?.addEventListener('submit', (e) => {
+    handleDeleteVoteDecision(e.submitter?.value || deleteVoteDialog.returnValue || '');
+  });
+  deleteVoteDialog.addEventListener('close', () => {
+    const action = deleteVoteDialog.returnValue;
+    deleteVoteDialog.returnValue = '';
+    handleDeleteVoteDecision(action);
+  });
+}
+
+function promptDeleteVote(id, rawEmail, { closeDetailAfter = false } = {}) {
+  const reopenDetailOnCancel = Boolean(closeDetailAfter && attemptDialog.open);
+  pendingDeleteVote = { id, rawEmail, reopenDetailOnCancel };
+  if (deleteVoteDialogDesc) {
+    deleteVoteDialogDesc.textContent = `Голос #${id} (${rawEmail || 'без email'}) и все его связи в графе будут удалены. После удаления можно пройти проверку повторно с тем же email, устройством и IP.`;
+  }
+  if (reopenDetailOnCancel) {
+    // Close detail dialog first and open confirmation on next tick so Chromium's dialog close-event queue stays clean
+    attemptDialog.close();
+    setTimeout(() => deleteVoteDialog?.showModal(), 0);
+  } else {
+    deleteVoteDialog?.showModal();
+  }
+}
+
+async function submitManualReview(id, decision, note = '', { reopenDetail = false } = {}) {
+  const resp = await apiFetch(`/api/admin/attempts/${id}/review`, {
+    method: 'POST',
+    body: JSON.stringify({ decision, note }),
+  });
+  if (resp?.ok) {
+    await refreshAll();
+    if (reopenDetail) {
+      await openAttemptDetail(id, { alreadyOpen: attemptDialog.open });
+    }
+  }
+  return resp;
+}
 
 // --- API helper ---
 async function apiFetch(url, options = {}) {
@@ -113,9 +193,24 @@ function formatTime(iso) {
 const VERDICT_LABELS = {
   accepted: 'Принят',
   flagged: 'Флаг (принят)',
+  manual_review: 'На проверке',
+  manual_rejected: 'Отклонён вручную',
   silent_blocked: 'Тихий блок',
   hard_blocked: 'Явный блок',
 };
+
+function getVerdictDisplayLabel(item) {
+  if (item.verdict === 'accepted' && item.reviewStatus === 'approved') {
+    return 'Принят (вручную ✓)';
+  }
+  return VERDICT_LABELS[item.verdict] || item.verdict;
+}
+
+function getUserVisibleLabel(userVisibleResult) {
+  if (userVisibleResult === 'rejected') return 'Увидел: отказ (403)';
+  if (userVisibleResult === 'pending_review') return 'Увидел: «На проверке»';
+  return 'Увидел: «Голос принят»';
+}
 
 const LAYER_SHORT_NAMES = {
   network: 'Сеть',
@@ -263,8 +358,12 @@ async function loadStats() {
 
   document.getElementById('kpi-total').textContent = s.totalAttempts;
   document.getElementById('kpi-accepted').textContent = s.accepted + s.flagged;
+  const reviewCount = Number(s.manualReview || 0);
+  const kpiReviewEl = document.getElementById('kpi-review');
+  if (kpiReviewEl) kpiReviewEl.textContent = reviewCount;
+  if (kpiReviewCard) kpiReviewCard.classList.toggle('has-pending', reviewCount > 0);
   document.getElementById('kpi-silent').textContent = s.silentBlocked;
-  document.getElementById('kpi-hard').textContent = s.hardBlocked;
+  document.getElementById('kpi-hard').textContent = s.hardBlocked + Number(s.manualRejected || 0);
   document.getElementById('kpi-avg-risk').textContent = `${s.avgRiskScore} / ${data.activeConfig.riskThreshold}`;
 
   const isHard = data.activeConfig.blockMode === 'hard_block';
@@ -360,8 +459,14 @@ async function loadAttempts() {
         })
         .join('');
 
-      const visibleText =
-        item.userVisibleResult === 'accepted' ? 'Увидел: «Голос принят»' : 'Увидел: отказ (403)';
+      const visibleText = getUserVisibleLabel(item.userVisibleResult);
+      const isPendingReview = item.verdict === 'manual_review';
+      const quickReviewBtns = isPendingReview
+        ? `
+            <button type="button" class="btn btn-success btn-sm btn-icon quick-approve-btn" data-id="${item.id}" title="Одобрить голос вручную" aria-label="Одобрить голос #${item.id}">✓</button>
+            <button type="button" class="btn btn-danger btn-sm btn-icon quick-reject-btn" data-id="${item.id}" title="Отклонить голос вручную" aria-label="Отклонить голос #${item.id}">✕</button>
+          `
+        : '';
 
       return `
         <tr>
@@ -375,8 +480,9 @@ async function loadAttempts() {
             <div class="email-sub">${escapeHtml(item.subnet)}</div>
           </td>
           <td>
-            <span class="badge badge-${item.verdict}">${VERDICT_LABELS[item.verdict] || item.verdict}</span>
+            <span class="badge badge-${item.verdict}">${escapeHtml(getVerdictDisplayLabel(item))}</span>
             <span class="visible-note">${visibleText}</span>
+            ${item.reviewNote ? `<span class="visible-note" title="${escapeHtml(item.reviewNote)}">💬 ${escapeHtml(item.reviewNote.slice(0, 40))}</span>` : ''}
           </td>
           <td>
             <span class="risk-val ${riskCls}">${item.riskScore}</span>
@@ -385,7 +491,11 @@ async function loadAttempts() {
           <td><div class="layer-matrix">${matrixHtml}</div></td>
           <td class="reason-cell">${item.blockingReason ? escapeHtml(item.blockingReason) : '<span class="muted">Все защиты пройдены</span>'}</td>
           <td>
-            <button type="button" class="btn btn-secondary btn-sm inspect-btn" data-id="${item.id}">Разбор</button>
+            <div class="row-actions">
+              <button type="button" class="btn btn-secondary btn-sm inspect-btn" data-id="${item.id}">Разбор</button>
+              ${quickReviewBtns}
+              <button type="button" class="btn btn-danger-outline btn-sm btn-icon delete-vote-btn" data-id="${item.id}" data-email="${escapeHtml(item.rawEmail)}" title="Удалить голос для повторной проверки" aria-label="Удалить голос #${item.id}">🗑</button>
+            </div>
           </td>
         </tr>
       `;
@@ -395,9 +505,34 @@ async function loadAttempts() {
   for (const btn of attemptsTbody.querySelectorAll('.inspect-btn')) {
     btn.addEventListener('click', () => openAttemptDetail(Number(btn.dataset.id)));
   }
+  for (const btn of attemptsTbody.querySelectorAll('.quick-approve-btn')) {
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        await submitManualReview(Number(btn.dataset.id), 'approve');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+  for (const btn of attemptsTbody.querySelectorAll('.quick-reject-btn')) {
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        await submitManualReview(Number(btn.dataset.id), 'reject');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+  for (const btn of attemptsTbody.querySelectorAll('.delete-vote-btn')) {
+    btn.addEventListener('click', () => {
+      promptDeleteVote(Number(btn.dataset.id), btn.dataset.email || '');
+    });
+  }
 }
 
-async function openAttemptDetail(id) {
+async function openAttemptDetail(id, { alreadyOpen = false } = {}) {
   let item;
   try {
     item = await apiFetch(`/api/admin/attempts/${id}`);
@@ -409,23 +544,75 @@ async function openAttemptDetail(id) {
   dialogTitle.textContent = `Попытка #${item.id} — ${item.rawEmail}`;
   dialogSubtitle.textContent = `${formatTime(item.createdAt)} · IP: ${item.ip} · Канонический email: ${item.canonicalEmail}`;
 
-  const isBlocked = item.verdict === 'silent_blocked' || item.verdict === 'hard_blocked';
-  const bannerHtml = isBlocked
-    ? `
-      <div class="blocker-banner">
-        <strong>На какой защите не удалось накрутить голос (${escapeHtml(LAYER_SHORT_NAMES[item.primaryBlockingLayer] || item.primaryBlockingLayer || 'Совокупный риск')}):</strong>
-        <div>${escapeHtml(item.blockingReason || 'Превышен порог суммарного риска')}</div>
-        <div class="email-sub" style="margin-top:0.35rem;color:#fecaca;">
-          Итог для админа: ${VERDICT_LABELS[item.verdict]} (риск ${item.riskScore} ≥ ${item.riskThreshold}) · Пользователь увидел: ${item.userVisibleResult === 'accepted' ? '«Ваш голос принят» (тихая блокировка)' : 'сообщение об отказе'}
+  const isBlocked =
+    item.verdict === 'silent_blocked' || item.verdict === 'hard_blocked' || item.verdict === 'manual_rejected';
+  const isManualReview = item.verdict === 'manual_review';
+
+  let bannerHtml;
+  if (isManualReview) {
+    bannerHtml = `
+      <div class="blocker-banner review">
+        <strong>Требуется ручная проверка — защита не уверена на 100%</strong>
+        <div>${escapeHtml(item.blockingReason || `Риск-скор ${item.riskScore} находится в серой зоне ниже порога автоблокировки (${item.riskThreshold})`)}</div>
+        <div class="email-sub" style="margin-top:0.35rem;color:#e9d5ff;">
+          Риск ${item.riskScore} / ${item.riskThreshold} · Пройдено слоёв: ${item.passedLayers}, провалено: ${item.failedLayers} · ${getUserVisibleLabel(item.userVisibleResult)}
         </div>
       </div>
-    `
-    : `
+    `;
+  } else if (isBlocked) {
+    bannerHtml = `
+      <div class="blocker-banner">
+        <strong>${item.verdict === 'manual_rejected' ? 'Голос отклонён администратором вручную' : `На какой защите не удалось накрутить голос (${escapeHtml(LAYER_SHORT_NAMES[item.primaryBlockingLayer] || item.primaryBlockingLayer || 'Совокупный риск')})`}:</strong>
+        <div>${escapeHtml(item.blockingReason || 'Превышен порог суммарного риска')}</div>
+        <div class="email-sub" style="margin-top:0.35rem;color:#fecaca;">
+          Итог для админа: ${escapeHtml(getVerdictDisplayLabel(item))} (риск ${item.riskScore} / ${item.riskThreshold}) · ${getUserVisibleLabel(item.userVisibleResult)}
+        </div>
+      </div>
+    `;
+  } else {
+    bannerHtml = `
       <div class="blocker-banner ok">
-        <strong>Голос принят (${VERDICT_LABELS[item.verdict]})</strong>
+        <strong>Голос принят (${escapeHtml(getVerdictDisplayLabel(item))})</strong>
         <div>Риск-скор ${item.riskScore} ниже порога блокировки ${item.riskThreshold}. Пройдено слоёв: ${item.passedLayers} из ${(item.layerResults || []).length}.</div>
       </div>
     `;
+  }
+
+  const reviewStatusSummary =
+    item.reviewStatus === 'pending'
+      ? 'Ожидает решения администратора'
+      : item.reviewStatus === 'approved'
+        ? `Одобрено вручную${item.reviewedAt ? ` (${formatTime(item.reviewedAt)})` : ''}`
+        : item.reviewStatus === 'rejected'
+          ? `Отклонено вручную${item.reviewedAt ? ` (${formatTime(item.reviewedAt)})` : ''}`
+          : 'Автоматическое решение (можно переопределить вручную)';
+
+  const origNote =
+    item.originalVerdict && item.originalVerdict !== item.verdict
+      ? `<span class="email-sub">Исходный вердикт защиты: ${escapeHtml(VERDICT_LABELS[item.originalVerdict] || item.originalVerdict)}</span>`
+      : '';
+
+  const reviewPanelHtml = `
+    <div class="review-panel">
+      <div class="review-panel-head">
+        <div>
+          <strong>Ручная проверка и управление голосом</strong>
+          <div class="email-sub">${escapeHtml(reviewStatusSummary)}</div>
+          ${origNote}
+        </div>
+        <button type="button" id="detail-delete-vote-btn" class="btn btn-danger-outline btn-sm">🗑 Удалить голос</button>
+      </div>
+      <div class="review-note-row">
+        <input type="text" id="detail-review-note" maxlength="500" placeholder="Комментарий проверки (необязательно)..." value="${escapeHtml(item.reviewNote || '')}">
+      </div>
+      <div class="review-panel-actions">
+        <button type="button" id="detail-approve-btn" class="btn btn-success btn-sm">✓ Принять голос</button>
+        <button type="button" id="detail-reject-btn" class="btn btn-danger btn-sm">✕ Отклонить (накрутка)</button>
+        ${item.verdict !== 'manual_review' ? '<button type="button" id="detail-reset-review-btn" class="btn btn-secondary btn-sm">↩ Вернуть на проверку</button>' : ''}
+        <span id="detail-review-msg" class="saved-msg" role="status" aria-live="polite"></span>
+      </div>
+    </div>
+  `;
 
   const metaHtml = `
     <div class="meta-strip">
@@ -515,8 +702,41 @@ async function openAttemptDetail(id) {
     </details>
   `;
 
-  dialogBody.innerHTML = `${bannerHtml}${metaHtml}<div class="layer-cards">${layersHtml}</div>${rawTelemetryHtml}`;
-  attemptDialog.showModal();
+  dialogBody.innerHTML = `${bannerHtml}${reviewPanelHtml}${metaHtml}<div class="layer-cards">${layersHtml}</div>${rawTelemetryHtml}`;
+
+  const noteInput = document.getElementById('detail-review-note');
+  const reviewMsg = document.getElementById('detail-review-msg');
+  const runDecision = async (decision, btn) => {
+    if (btn) btn.disabled = true;
+    if (reviewMsg) reviewMsg.textContent = 'Сохранение...';
+    try {
+      const resp = await submitManualReview(item.id, decision, noteInput?.value || '', { reopenDetail: true });
+      if (!resp?.ok && reviewMsg) {
+        reviewMsg.style.color = '#fca5a5';
+        reviewMsg.textContent = resp?.error || 'Не удалось сохранить решение';
+      }
+    } catch {
+      if (reviewMsg) {
+        reviewMsg.style.color = '#fca5a5';
+        reviewMsg.textContent = 'Ошибка соединения';
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+
+  document.getElementById('detail-approve-btn')?.addEventListener('click', (e) => runDecision('approve', e.currentTarget));
+  document.getElementById('detail-reject-btn')?.addEventListener('click', (e) => runDecision('reject', e.currentTarget));
+  document
+    .getElementById('detail-reset-review-btn')
+    ?.addEventListener('click', (e) => runDecision('reset_pending', e.currentTarget));
+  document.getElementById('detail-delete-vote-btn')?.addEventListener('click', () => {
+    promptDeleteVote(item.id, item.rawEmail, { closeDetailAfter: true });
+  });
+
+  if (!alreadyOpen && !attemptDialog.open) {
+    attemptDialog.showModal();
+  }
 }
 
 // --- Relation Graph Visualization (Obsidian-style Physics Canvas) ---
@@ -709,6 +929,7 @@ async function loadSettings() {
   document.getElementById('set-rateLimitWindowSec').value = s.rateLimitWindowSec;
   document.getElementById('set-rateLimitMaxPerIp').value = s.rateLimitMaxPerIp;
   document.getElementById('set-rateLimitMaxPerSubnet').value = s.rateLimitMaxPerSubnet;
+  document.getElementById('set-manualReviewEnabled').checked = s.manualReviewEnabled !== false;
   document.getElementById('set-strictCrossChecks').checked = s.strictCrossChecks !== false;
   document.getElementById('set-autoDetectLocalExternalIp').checked = Boolean(s.autoDetectLocalExternalIp);
   document.getElementById('set-enableEmailQualityCheck').checked = s.enableEmailQualityCheck !== false;
@@ -788,6 +1009,7 @@ settingsForm.addEventListener('submit', async (e) => {
     rateLimitWindowSec: Number(document.getElementById('set-rateLimitWindowSec').value),
     rateLimitMaxPerIp: Number(document.getElementById('set-rateLimitMaxPerIp').value),
     rateLimitMaxPerSubnet: Number(document.getElementById('set-rateLimitMaxPerSubnet').value),
+    manualReviewEnabled: document.getElementById('set-manualReviewEnabled').checked,
     strictCrossChecks: document.getElementById('set-strictCrossChecks').checked,
     autoDetectLocalExternalIp: document.getElementById('set-autoDetectLocalExternalIp').checked,
     enableEmailQualityCheck: document.getElementById('set-enableEmailQualityCheck').checked,
@@ -816,6 +1038,12 @@ settingsForm.addEventListener('submit', async (e) => {
       body: JSON.stringify(payload),
     });
 
+    if (!resp?.ok) {
+      settingsSavedMsg.style.color = '#fca5a5';
+      settingsSavedMsg.textContent = resp?.error || 'Ошибка сохранения настроек';
+      return;
+    }
+
     if (resp?.settings) {
       document.getElementById('set-riskThreshold').value = resp.settings.riskThreshold;
       document.getElementById('set-flagThreshold').value = resp.settings.flagThreshold;
@@ -837,19 +1065,29 @@ settingsForm.addEventListener('submit', async (e) => {
       if (resp.settings.smtpMode === 'dev_log') loadDevOtps();
     }
 
+    settingsSavedMsg.style.color = '#4ade80';
     settingsSavedMsg.textContent = 'Настройки сохранены ✓';
     await loadStats();
     setTimeout(() => {
       settingsSavedMsg.textContent = '';
     }, 3000);
   } catch {
+    settingsSavedMsg.style.color = '#fca5a5';
     settingsSavedMsg.textContent = 'Ошибка сохранения настроек';
   }
 });
 
 openResetDialogBtn.addEventListener('click', () => {
+  resetActionHandled = false;
   resetDialog.showModal();
 });
+
+if (kpiReviewCard) {
+  kpiReviewCard.addEventListener('click', () => {
+    filterVerdict.value = 'manual_review';
+    loadAttempts();
+  });
+}
 
 // --- Filters & Refresh ---
 async function refreshAll() {
@@ -876,7 +1114,13 @@ filterSearch.addEventListener('input', () => {
 function startPolling() {
   stopPolling();
   pollTimer = setInterval(() => {
-    if (autoRefreshCb.checked && !attemptDialog.open && !resetDialog.open && !adminApp.hidden) {
+    if (
+      autoRefreshCb.checked &&
+      !attemptDialog.open &&
+      !resetDialog.open &&
+      !deleteVoteDialog?.open &&
+      !adminApp.hidden
+    ) {
       refreshAll();
     }
   }, 4000);

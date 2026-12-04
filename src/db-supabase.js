@@ -8,6 +8,14 @@ function unwrap(res, op) {
   return res;
 }
 
+function isMissingReviewColumnError(error) {
+  const msg = String(error?.message || error || '');
+  return (
+    /(review_status|reviewed_at|review_note|original_verdict)/i.test(msg) &&
+    /(does not exist|Could not find|schema cache|column)/i.test(msg)
+  );
+}
+
 function quotePostgrest(val) {
   const escaped = String(val).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   return `"${escaped}"`;
@@ -388,39 +396,63 @@ export function createSupabaseRepo({ supabaseUrl, supabaseKey, client } = {}) {
     },
 
     async insertVote(vote) {
-      const { data } = unwrap(
-        await supabase
+      const baseRow = {
+        created_at: vote.createdAt,
+        created_at_ms: vote.createdAtMs,
+        raw_email: vote.rawEmail,
+        canonical_email: vote.canonicalEmail,
+        email_domain: vote.emailDomain,
+        email_prefix_pattern: vote.emailPrefixPattern,
+        ip: vote.ip,
+        subnet: vote.subnet,
+        device_hash: vote.deviceHash,
+        canvas_hash: vote.canvasHash,
+        webgl_hash: vote.webglHash,
+        audio_hash: vote.audioHash,
+        storage_token: vote.storageToken,
+        cookie_token: vote.cookieToken,
+        verdict: vote.verdict,
+        user_visible_result: vote.userVisibleResult,
+        risk_score: vote.riskScore,
+        risk_threshold: vote.riskThreshold,
+        primary_blocking_layer: vote.primaryBlockingLayer,
+        blocking_reason: vote.blockingReason,
+        passed_layers: vote.passedLayers,
+        failed_layers: vote.failedLayers,
+        layer_results_json: JSON.stringify(vote.layerResults),
+        telemetry_json: JSON.stringify(vote.telemetry),
+      };
+
+      const fullRow = {
+        ...baseRow,
+        review_status: vote.reviewStatus ?? null,
+        reviewed_at: vote.reviewedAt ?? null,
+        review_note: vote.reviewNote ?? null,
+        original_verdict: vote.originalVerdict ?? null,
+      };
+
+      let res = await supabase.from('votes').insert(fullRow).select('id').single();
+      if (res?.error && isMissingReviewColumnError(res.error)) {
+        const telemetryWithFallback = {
+          ...(vote.telemetry && typeof vote.telemetry === 'object' ? vote.telemetry : {}),
+          ...(vote.reviewStatus || vote.originalVerdict
+            ? {
+                _manualReview: {
+                  reviewStatus: vote.reviewStatus ?? null,
+                  reviewedAt: vote.reviewedAt ?? null,
+                  reviewNote: vote.reviewNote ?? null,
+                  originalVerdict: vote.originalVerdict ?? null,
+                },
+              }
+            : {}),
+        };
+        res = await supabase
           .from('votes')
-          .insert({
-            created_at: vote.createdAt,
-            created_at_ms: vote.createdAtMs,
-            raw_email: vote.rawEmail,
-            canonical_email: vote.canonicalEmail,
-            email_domain: vote.emailDomain,
-            email_prefix_pattern: vote.emailPrefixPattern,
-            ip: vote.ip,
-            subnet: vote.subnet,
-            device_hash: vote.deviceHash,
-            canvas_hash: vote.canvasHash,
-            webgl_hash: vote.webglHash,
-            audio_hash: vote.audioHash,
-            storage_token: vote.storageToken,
-            cookie_token: vote.cookieToken,
-            verdict: vote.verdict,
-            user_visible_result: vote.userVisibleResult,
-            risk_score: vote.riskScore,
-            risk_threshold: vote.riskThreshold,
-            primary_blocking_layer: vote.primaryBlockingLayer,
-            blocking_reason: vote.blockingReason,
-            passed_layers: vote.passedLayers,
-            failed_layers: vote.failedLayers,
-            layer_results_json: JSON.stringify(vote.layerResults),
-            telemetry_json: JSON.stringify(vote.telemetry),
-          })
+          .insert({ ...baseRow, telemetry_json: JSON.stringify(telemetryWithFallback) })
           .select('id')
-          .single(),
-        'insertVote'
-      );
+          .single();
+      }
+      const { data } = unwrap(res, 'insertVote');
       return Number(data.id);
     },
 
@@ -500,32 +532,53 @@ export function createSupabaseRepo({ supabaseUrl, supabaseKey, client } = {}) {
     },
 
     async listVotes({ verdict = 'all', layer = 'all', search = '', limit = 100, offset = 0 } = {}) {
-      let query = supabase.from('votes').select('*', { count: 'exact' });
+      const buildBaseQuery = (applyManuallyApprovedCol = true) => {
+        let query = supabase.from('votes').select('*', { count: 'exact' });
 
-      if (verdict && verdict !== 'all') {
-        if (verdict === 'blocked') {
-          query = query.in('verdict', ['silent_blocked', 'hard_blocked']);
-        } else {
-          query = query.eq('verdict', verdict);
+        if (verdict && verdict !== 'all') {
+          if (verdict === 'blocked') {
+            query = query.in('verdict', ['silent_blocked', 'hard_blocked', 'manual_rejected']);
+          } else if (verdict === 'manually_approved') {
+            if (applyManuallyApprovedCol) {
+              query = query.eq('review_status', 'approved');
+            } else {
+              query = query.eq('verdict', 'accepted');
+            }
+          } else {
+            query = query.eq('verdict', verdict);
+          }
         }
-      }
-      if (layer && layer !== 'all') {
-        query = query.eq('primary_blocking_layer', layer);
-      }
-      if (search && search.trim()) {
-        const pattern = sanitizeIlikePattern(search);
-        if (pattern) {
-          const q = quotePostgrest(pattern);
-          query = query.or(
-            `raw_email.ilike.${q},canonical_email.ilike.${q},ip.ilike.${q},blocking_reason.ilike.${q}`
-          );
+        if (layer && layer !== 'all') {
+          query = query.eq('primary_blocking_layer', layer);
         }
+        if (search && search.trim()) {
+          const pattern = sanitizeIlikePattern(search);
+          if (pattern) {
+            const q = quotePostgrest(pattern);
+            query = query.or(
+              `raw_email.ilike.${q},canonical_email.ilike.${q},ip.ilike.${q},blocking_reason.ilike.${q}`
+            );
+          }
+        }
+        return query;
+      };
+
+      const res = await buildBaseQuery(true).order('id', { ascending: false }).range(offset, offset + limit - 1);
+      if (res?.error && verdict === 'manually_approved' && isMissingReviewColumnError(res.error)) {
+        const fallbackRes = unwrap(
+          await buildBaseQuery(false).order('id', { ascending: false }).range(0, 999),
+          'listVotes.fallback'
+        );
+        const filtered = (fallbackRes.data || [])
+          .map(hydrateVoteRow)
+          .filter((item) => item.reviewStatus === 'approved');
+        return {
+          total: filtered.length,
+          items: filtered.slice(offset, offset + limit),
+        };
       }
 
-      const { data, count } = unwrap(
-        await query.order('id', { ascending: false }).range(offset, offset + limit - 1),
-        'listVotes'
-      );
+      const { data, count } = unwrap(res, 'listVotes');
 
       return {
         total: Number(count || 0),
@@ -541,16 +594,149 @@ export function createSupabaseRepo({ supabaseUrl, supabaseKey, client } = {}) {
       return data ? hydrateVoteRow(data) : null;
     },
 
-    async getStats() {
-      const rows = await fetchPaginated(
-        (from, to) =>
-          supabase
+    async reviewVote(id, { decision, note = '' }) {
+      const existing = await this.getVoteById(id);
+      if (!existing) return null;
+
+      const originalVerdict = existing.originalVerdict || existing.verdict;
+      const cleanNote = typeof note === 'string' && note.trim() ? note.trim().slice(0, 500) : null;
+      const nowIso = new Date().toISOString();
+
+      let nextVerdict = existing.verdict;
+      let nextReviewStatus = existing.reviewStatus;
+      let nextReviewedAt = nowIso;
+
+      if (decision === 'approve') {
+        nextVerdict = 'accepted';
+        nextReviewStatus = 'approved';
+      } else if (decision === 'reject') {
+        nextVerdict = 'manual_rejected';
+        nextReviewStatus = 'rejected';
+      } else if (decision === 'reset_pending') {
+        nextVerdict = 'manual_review';
+        nextReviewStatus = 'pending';
+        nextReviewedAt = null;
+      }
+
+      const res = await supabase
+        .from('votes')
+        .update({
+          verdict: nextVerdict,
+          review_status: nextReviewStatus,
+          reviewed_at: nextReviewedAt,
+          review_note: cleanNote,
+          original_verdict: originalVerdict,
+        })
+        .eq('id', id);
+
+      if (res?.error && isMissingReviewColumnError(res.error)) {
+        const nextTelemetry = {
+          ...(existing.telemetry && typeof existing.telemetry === 'object' ? existing.telemetry : {}),
+          _manualReview: {
+            reviewStatus: nextReviewStatus,
+            reviewedAt: nextReviewedAt,
+            reviewNote: cleanNote,
+            originalVerdict,
+          },
+        };
+        unwrap(
+          await supabase
             .from('votes')
-            .select('verdict, risk_score, primary_blocking_layer, layer_results_json')
-            .order('id', { ascending: false })
-            .range(from, to),
-        20000
+            .update({
+              verdict: nextVerdict,
+              telemetry_json: JSON.stringify(nextTelemetry),
+            })
+            .eq('id', id),
+          'reviewVote.fallback'
+        );
+      } else {
+        unwrap(res, 'reviewVote');
+      }
+
+      return this.getVoteById(id);
+    },
+
+    async deleteVoteById(id) {
+      const { data: existing } = unwrap(
+        await supabase.from('votes').select('id, raw_email, canonical_email').eq('id', id).maybeSingle(),
+        'deleteVoteById.select'
       );
+      if (!existing) return { deleted: false };
+
+      const { data: touchedEdges } = unwrap(
+        await supabase.from('graph_edges').select('source, target').eq('vote_id', id),
+        'deleteVoteById.edges'
+      );
+      const candidateNodes = [...new Set((touchedEdges || []).flatMap((e) => [e.source, e.target]).filter(Boolean))];
+
+      unwrap(await supabase.from('graph_edges').delete().eq('vote_id', id), 'deleteVoteById.deleteEdges');
+      unwrap(await supabase.from('votes').delete().eq('id', id), 'deleteVoteById.deleteVote');
+
+      if (candidateNodes.length > 0) {
+        const inList = candidateNodes.map(quotePostgrest).join(',');
+        const { data: remainingEdges } = unwrap(
+          await supabase
+            .from('graph_edges')
+            .select('source, target')
+            .or(`source.in.(${inList}),target.in.(${inList})`),
+          'deleteVoteById.remainingEdges'
+        );
+        const stillReferenced = new Set();
+        for (const e of remainingEdges || []) {
+          if (e.source) stillReferenced.add(e.source);
+          if (e.target) stillReferenced.add(e.target);
+        }
+        const orphanIds = candidateNodes.filter((nid) => !stillReferenced.has(nid));
+        if (orphanIds.length > 0) {
+          unwrap(
+            await supabase.from('graph_nodes').delete().in('id', orphanIds),
+            'deleteVoteById.pruneNodes'
+          );
+        }
+      }
+
+      if (existing.canonical_email) {
+        const otpDel = await supabase
+          .from('email_otps')
+          .delete()
+          .eq('canonical_email', existing.canonical_email);
+        if (otpDel?.error && !/does not exist|Could not find the table/i.test(String(otpDel.error.message || ''))) {
+          unwrap(otpDel, 'deleteVoteById.email_otps');
+        }
+      }
+
+      return {
+        deleted: true,
+        id: Number(existing.id),
+        rawEmail: existing.raw_email,
+        canonicalEmail: existing.canonical_email,
+      };
+    },
+
+    async getStats() {
+      let rows;
+      try {
+        rows = await fetchPaginated(
+          (from, to) =>
+            supabase
+              .from('votes')
+              .select('verdict, review_status, risk_score, primary_blocking_layer, layer_results_json, telemetry_json')
+              .order('id', { ascending: false })
+              .range(from, to),
+          20000
+        );
+      } catch (err) {
+        if (!isMissingReviewColumnError(err)) throw err;
+        rows = await fetchPaginated(
+          (from, to) =>
+            supabase
+              .from('votes')
+              .select('verdict, risk_score, primary_blocking_layer, layer_results_json, telemetry_json')
+              .order('id', { ascending: false })
+              .range(from, to),
+          20000
+        );
+      }
       return summarizeVoteStats(rows);
     },
 

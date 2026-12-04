@@ -13,6 +13,7 @@ const BOT_UA_REGEX =
 export function extractClientIp(req, trustProxyHeaders = true) {
   const headers = req.headers || {};
   const xff = headers['x-forwarded-for'];
+  const vercelXff = headers['x-vercel-forwarded-for'];
   const cfIp = headers['cf-connecting-ip'];
   const realIp = headers['x-real-ip'];
   const remote = req.socket?.remoteAddress || req.ip || '127.0.0.1';
@@ -21,20 +22,36 @@ export function extractClientIp(req, trustProxyHeaders = true) {
   let proxyHops = [];
 
   if (trustProxyHeaders) {
-    if (cfIp) {
-      ip = String(cfIp).trim();
-    } else if (xff) {
+    if (xff) {
       proxyHops = String(xff)
         .split(',')
         .map((s) => normalizeIp(s))
         .filter(Boolean);
-      if (proxyHops.length > 0) {
-        ip = proxyHops[0];
+    }
+    if (cfIp) {
+      ip = String(cfIp).trim();
+    } else if (vercelXff) {
+      // Unspoofable Vercel Edge client IP takes precedence over user-supplied X-Forwarded-For chains
+      const vercelHops = String(vercelXff)
+        .split(',')
+        .map((s) => normalizeIp(s))
+        .filter(Boolean);
+      if (vercelHops.length > 0) {
+        ip = vercelHops[0];
       }
+      if (proxyHops.length === 0) proxyHops = vercelHops;
+    } else if (proxyHops.length > 0) {
+      ip = proxyHops[0];
     } else if (realIp) {
       ip = String(realIp).trim();
     }
   }
+
+  // Vercel Edge/Fluid Compute can attach a single-hop RFC 7239 Forwarded header on legitimate traffic.
+  const forwardedHeader = String(headers['forwarded'] || '');
+  const forwardedHopCount = forwardedHeader ? forwardedHeader.split(',').filter((s) => s.trim()).length : 0;
+  const isBenignVercelForwarded = Boolean(headers['x-vercel-id']) && forwardedHopCount <= 1;
+  const suspiciousForwarded = Boolean(forwardedHeader) && !isBenignVercelForwarded;
 
   return {
     ip: normalizeIp(ip),
@@ -42,7 +59,7 @@ export function extractClientIp(req, trustProxyHeaders = true) {
     proxyHops,
     hasProxyHeaders: Boolean(
       headers['via'] ||
-        headers['forwarded'] ||
+        suspiciousForwarded ||
         headers['proxy-connection'] ||
         headers['x-proxy-id'] ||
         proxyHops.length > 1
@@ -413,7 +430,7 @@ export async function runNetworkLayer({
     headerIssues.push(`Подозрительный Sec-Fetch-Site: ${secFetchSite}`);
   }
   // Modern browsers send Sec-Fetch-* on fetch() requests; missing on Chrome/Firefox UA suggests scripted replay
-  const claimsModernBrowser = /(Chrome|Firefox|Edg)\/\d{2,3}/i.test(ua);
+  const claimsModernBrowser = /(Chrome|Firefox|Edg)\/\d{2,}/i.test(ua);
   if (claimsModernBrowser && !secFetchSite && !secFetchMode) {
     headerIssues.push('Заявлен современный браузер, но отсутствуют Sec-Fetch-* заголовки');
   }

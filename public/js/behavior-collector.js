@@ -24,7 +24,8 @@ export function createBehaviorTracker({ formEl, emailInputEl, otpInputEl = null,
   let pasted = false;
   let focusCount = 0;
   let clickTrusted = true;
-  let submitTrusted = true;
+  let submitTrusted = false;
+  let hadUntrustedSubmit = false;
 
   const keyDownTimes = new Map();
   const keyDwellTimes = [];
@@ -44,8 +45,14 @@ export function createBehaviorTracker({ formEl, emailInputEl, otpInputEl = null,
       return;
     }
     mouseMoves++;
-    if (pointerPoints.length < 150) {
-      pointerPoints.push({ x: e.clientX, y: e.clientY, t: performance.now() });
+    const now = performance.now();
+    const last = pointerPoints[pointerPoints.length - 1];
+    if (!last || now - last.t >= 16 || Math.hypot(e.clientX - last.x, e.clientY - last.y) >= 8) {
+      if (pointerPoints.length >= 200) {
+        // Keep a representative trajectory across the entire session instead of truncating early on 1000Hz mice
+        pointerPoints.shift();
+      }
+      pointerPoints.push({ x: e.clientX, y: e.clientY, t: now });
     }
   };
 
@@ -56,6 +63,7 @@ export function createBehaviorTracker({ formEl, emailInputEl, otpInputEl = null,
 
   const onKeyDown = (e) => {
     markInteraction();
+    if (e.repeat) return;
     if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta') return;
     const now = performance.now();
     keystrokes++;
@@ -107,7 +115,12 @@ export function createBehaviorTracker({ formEl, emailInputEl, otpInputEl = null,
 
   return {
     recordSubmitEvent(e) {
-      if (e && e.isTrusted === false) submitTrusted = false;
+      if (e && e.isTrusted === false) {
+        hadUntrustedSubmit = true;
+        submitTrusted = false;
+      } else if (e && e.isTrusted === true && !hadUntrustedSubmit) {
+        submitTrusted = true;
+      }
     },
 
     snapshot() {

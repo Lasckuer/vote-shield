@@ -780,3 +780,213 @@ test('Vercel URL-encoded x-vercel-ip-timezone header is decoded for GeoIP mismat
     await repo.close();
   }
 });
+
+test('Manual review triggers when defense is not 100% certain (gray zone or single layer fail) and respects settings', async () => {
+  const repo = initDatabase(':memory:');
+  try {
+    const settings = await repo.saveSettings({
+      powDifficulty: 2,
+      riskThreshold: 50,
+      flagThreshold: 25,
+      manualReviewEnabled: true,
+      blockMode: 'silent_block',
+    });
+
+    // 1. Single check fail below flagThreshold (locale_coherence = 22 < 25) -> manual_review!
+    const subLocale = await makeCleanSubmission(repo, {
+      ip: '198.18.91.1',
+      email: 'olga.karpova@example.com',
+      headers: { 'accept-language': 'fr-FR,fr;q=0.9' },
+    });
+    const rLocale = await evaluateVoteAttempt({ ...subLocale, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(rLocale.riskScore, 22);
+    assert.equal(rLocale.failedLayers, 1);
+    assert.equal(rLocale.verdict, 'manual_review');
+    assert.equal(rLocale.reviewStatus, 'pending');
+    assert.equal(rLocale.originalVerdict, 'manual_review');
+    assert.equal(rLocale.userVisibleResult, 'accepted'); // stealthy in silent_block mode
+    assert.ok(rLocale.blockingReason);
+
+    // 2. Gray-zone risk (25..49) in hard_block mode -> manual_review with userVisibleResult='pending_review'
+    const hardSettings = await repo.saveSettings({ blockMode: 'hard_block' });
+    const subGray = await makeCleanSubmission(repo, {
+      ip: '198.18.91.2',
+      email: 'victor.petrov@example.com',
+      headers: { 'x-vercel-ip-country': 'US', 'x-vercel-ip-timezone': 'America%2FNew_York' }, // +32 fail
+    });
+    const rGray = await evaluateVoteAttempt({ ...subGray, repo, settings: hardSettings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(rGray.riskScore, 32);
+    assert.equal(rGray.verdict, 'manual_review');
+    assert.equal(rGray.reviewStatus, 'pending');
+    assert.equal(rGray.userVisibleResult, 'pending_review');
+
+    // 3. Minor warn below flagThreshold (pasted + fast = 15, 0 failedLayers) -> stays accepted
+    const subMinorWarn = await makeCleanSubmission(repo, {
+      ip: '198.18.91.3',
+      email: 'marina.belova@example.com',
+      behavior: {
+        dwellTimeMs: 2600,
+        interactionTimeMs: 1200,
+        mouseMoves: 15,
+        mousePathLength: 320,
+        mouseStraightness: 0.78,
+        mouseSpeedStdDev: 0.3,
+        touchEvents: 0,
+        keystrokes: 0,
+        pasted: true,
+        focusCount: 1,
+        clickTrusted: true,
+        submitTrusted: true,
+      },
+    });
+    const rMinor = await evaluateVoteAttempt({ ...subMinorWarn, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(rMinor.riskScore, 15);
+    assert.equal(rMinor.failedLayers, 0);
+    assert.equal(rMinor.verdict, 'accepted');
+    assert.equal(rMinor.reviewStatus, null);
+
+    // 4. manualReviewEnabled=false falls back to legacy 'flagged' verdict
+    const legacySettings = await repo.saveSettings({ manualReviewEnabled: false, blockMode: 'silent_block' });
+    const subLegacy = await makeCleanSubmission(repo, {
+      ip: '198.18.91.4',
+      email: 'igor.stepanov@example.com',
+      headers: { 'x-vercel-ip-country': 'US', 'x-vercel-ip-timezone': 'America%2FNew_York' },
+    });
+    const rLegacy = await evaluateVoteAttempt({ ...subLegacy, repo, settings: legacySettings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(rLegacy.verdict, 'flagged');
+    assert.equal(rLegacy.reviewStatus, null);
+  } finally {
+    await repo.close();
+  }
+});
+
+test('Audit fixes across all 6 layers: Vercel headers, IPv6 /48, empty-screen FP bypass, Linux UA mismatch, dual-stack WebRTC, same-country TZ drift, and tampered storage graph linkage', async () => {
+  const repo = initDatabase(':memory:');
+  try {
+    const settings = await repo.saveSettings({ powDifficulty: 2, trustProxyHeaders: true });
+
+    // 1. Layer 1: x-vercel-forwarded-for takes precedence over spoofed X-Forwarded-For, and benign single-hop Vercel Forwarded does not false-positive
+    const subVercel = await makeCleanSubmission(repo, {
+      ip: '198.18.92.10',
+      email: 'svetlana.orlova@example.com',
+      headers: {
+        'x-vercel-id': 'dub1::abc123',
+        'x-vercel-forwarded-for': '198.18.92.10',
+        'x-forwarded-for': '198.18.92.10',
+        forwarded: 'for=198.18.92.10;proto=https;host=vote.example.com',
+      },
+    });
+    const rVercel = await evaluateVoteAttempt({ ...subVercel, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(rVercel.ip, '198.18.92.10');
+    assert.equal(getCheck(rVercel, 'network', 'proxy_headers').status, 'pass');
+    assert.equal(rVercel.riskScore, 0);
+
+    // Spoofed X-Forwarded-For prepended before real Vercel IP -> uses real x-vercel-forwarded-for AND flags multi-hop proxy_headers
+    const subSpoofXff = await makeCleanSubmission(repo, {
+      ip: '198.18.92.11',
+      email: 'artem.gusev@example.com',
+      headers: {
+        'x-vercel-id': 'dub1::def456',
+        'x-vercel-forwarded-for': '198.18.92.11',
+        'x-forwarded-for': '1.2.3.4, 198.18.92.11',
+      },
+    });
+    const rSpoofXff = await evaluateVoteAttempt({ ...subSpoofXff, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(rSpoofXff.ip, '198.18.92.11');
+    assert.equal(getCheck(rSpoofXff, 'network', 'proxy_headers').status, 'warn');
+
+    // IPv6 normalization and proper /48 subnet expansion
+    const subV6a = await makeCleanSubmission(repo, {
+      ip: '[2001:DB8::1]:443',
+      email: 'ipv6.user1@example.com',
+    });
+    const rV6a = await evaluateVoteAttempt({ ...subV6a, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(rV6a.ip, '2001:db8::1');
+    assert.equal(rV6a.subnet, '2001:db8:0::/48');
+
+    const subV6b = await makeCleanSubmission(repo, {
+      ip: '2001:db8::2',
+      email: 'ipv6.user2@example.com',
+    });
+    const rV6b = await evaluateVoteAttempt({ ...subV6b, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(rV6b.subnet, '2001:db8:0::/48');
+
+    // 2. Layer 2: { screen: {} } bypass is blocked; Linux desktop UA vs Win32 platform is caught
+    const subEmptyScreen = await makeCleanSubmission(repo, {
+      ip: '198.18.92.20',
+      email: 'bypass.screen@example.com',
+      fingerprint: { screen: {} },
+    });
+    const rEmptyScreen = await evaluateVoteAttempt({ ...subEmptyScreen, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(getCheck(rEmptyScreen, 'fingerprint', 'fp_presence').status, 'fail');
+    assert.ok(rEmptyScreen.riskScore >= 45);
+
+    const subLinuxMismatch = await makeCleanSubmission(repo, {
+      ip: '198.18.92.21',
+      email: 'linux.spoof@example.com',
+      headers: {
+        'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+    });
+    const rLinuxMismatch = await evaluateVoteAttempt({ ...subLinuxMismatch, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.notEqual(getCheck(rLinuxMismatch, 'fingerprint', 'automation_headless').status, 'pass');
+
+    // 3. Layer 4: Dual-stack IPv4 HTTP + IPv6 WebRTC does NOT false-positive
+    const subDualStack = await makeCleanSubmission(repo, {
+      ip: '198.18.92.30',
+      email: 'dualstack.user@example.com',
+      geoEnv: {
+        timezone: 'Europe/Moscow',
+        timezoneOffset: getExpectedJsOffsetMinutes('Europe/Moscow'),
+        language: 'ru-RU',
+        languages: ['ru-RU', 'ru'],
+        webrtc: { supported: true, localIps: [], publicIps: ['2a00:1450:4001:81a::200e'], candidateTypes: ['srflx'] },
+      },
+    });
+    const rDualStack = await evaluateVoteAttempt({ ...subDualStack, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(getCheck(rDualStack, 'geo_env', 'webrtc_ip_leak').status, 'unverified');
+    assert.equal(rDualStack.riskScore, 0);
+
+    // 4. Layer 4: Same-country RU mobile carrier GeoIP city drift (RU/Europe/Moscow IP vs Asia/Novosibirsk browser) -> mild warn (+10), accepted
+    const subRuDrift = await makeCleanSubmission(repo, {
+      ip: '198.18.92.31',
+      email: 'siberia.mobile@example.com',
+      timezone: 'Asia/Novosibirsk',
+      headers: { 'x-vercel-ip-country': 'RU', 'x-vercel-ip-timezone': 'Europe%2FMoscow' },
+    });
+    const rRuDrift = await evaluateVoteAttempt({ ...subRuDrift, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(getCheck(rRuDrift, 'geo_env', 'geo_tz_match').status, 'warn');
+    assert.equal(getCheck(rRuDrift, 'geo_env', 'geo_tz_match').score, 10);
+    assert.equal(rRuDrift.verdict, 'accepted');
+
+    // 5. Layer 3: Tampered localStorage with surviving IndexedDB links graph to original storage token
+    const origTok = 'orig_idb_token_777';
+    const subStore1 = await makeCleanSubmission(repo, {
+      ip: '198.18.92.40',
+      email: 'store.orig@example.com',
+      storageId: origTok,
+    });
+    await evaluateVoteAttempt({ ...subStore1, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+
+    const subStore2 = await makeCleanSubmission(repo, {
+      ip: '198.18.92.41',
+      email: 'store.tamper@example.com',
+      storage: {
+        localStorageId: 'fake_overwritten_local_tok',
+        sessionStorageId: 'fake_overwritten_local_tok',
+        indexedDbId: origTok,
+        cacheId: origTok,
+        restoredFromBackup: 'IndexedDB (конфликт с localStorage)',
+        storageBlocked: false,
+        quotaBytes: 4_000_000_000,
+        incognitoSuspected: false,
+      },
+    });
+    const rStore2 = await evaluateVoteAttempt({ ...subStore2, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(rStore2.storageToken, origTok);
+    assert.equal(getCheck(rStore2, 'storage', 'storage_reuse').status, 'fail');
+    assert.equal(getCheck(rStore2, 'email_graph', 'relation_graph').status, 'fail');
+  } finally {
+    await repo.close();
+  }
+});

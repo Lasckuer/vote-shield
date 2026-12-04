@@ -129,8 +129,8 @@ export function createObsidianGraph({
 
   function nodeColor(n) {
     if (n.type === 'email') {
-      if (n.verdict && n.verdict.includes('blocked')) return '#ef4444';
-      if (n.verdict === 'flagged') return '#f59e0b';
+      if (n.verdict && (n.verdict.includes('blocked') || n.verdict === 'manual_rejected')) return '#ef4444';
+      if (n.verdict === 'manual_review' || n.verdict === 'flagged') return '#f59e0b';
       return '#22c55e';
     }
     if (n.type === 'ip') return '#38bdf8';

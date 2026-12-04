@@ -2,17 +2,37 @@ import { isLoopbackOrPrivate, normalizeIp } from '../../data/vpn-cidrs.js';
 
 // Map common country codes to plausible IANA timezone prefixes for local GeoIP consistency checking.
 const COUNTRY_TZ_PREFIXES = {
-  RU: ['Europe/Moscow', 'Europe/Samara', 'Europe/Kaliningrad', 'Europe/Volgograd', 'Europe/Saratov', 'Asia/Yekaterinburg', 'Asia/Omsk', 'Asia/Novosibirsk', 'Asia/Krasnoyarsk', 'Asia/Irkutsk', 'Asia/Yakutsk', 'Asia/Vladivostok', 'Asia/Kamchatka'],
-  US: ['America/', 'Pacific/Honolulu'],
+  RU: [
+    'Europe/Moscow', 'Europe/Samara', 'Europe/Kaliningrad', 'Europe/Volgograd', 'Europe/Saratov',
+    'Europe/Kirov', 'Europe/Astrakhan', 'Europe/Ulyanovsk',
+    'Asia/Yekaterinburg', 'Asia/Omsk', 'Asia/Novosibirsk', 'Asia/Barnaul', 'Asia/Tomsk',
+    'Asia/Novokuznetsk', 'Asia/Krasnoyarsk', 'Asia/Irkutsk', 'Asia/Chita', 'Asia/Yakutsk',
+    'Asia/Khandyga', 'Asia/Vladivostok', 'Asia/Ust-Nera', 'Asia/Magadan', 'Asia/Sakhalin',
+    'Asia/Srednekolymsk', 'Asia/Kamchatka', 'Asia/Anadyr',
+  ],
+  US: ['America/', 'Pacific/Honolulu', 'Pacific/Anchorage'],
   CA: ['America/'],
   GB: ['Europe/London'],
-  DE: ['Europe/Berlin'],
+  DE: ['Europe/Berlin', 'Europe/Busingen'],
   FR: ['Europe/Paris'],
   NL: ['Europe/Amsterdam'],
   PL: ['Europe/Warsaw'],
-  UA: ['Europe/Kyiv', 'Europe/Kiev'],
-  KZ: ['Asia/Almaty', 'Asia/Qyzylorda', 'Asia/Aqtobe', 'Asia/Oral', 'Asia/Atyrau'],
+  UA: ['Europe/Kyiv', 'Europe/Kiev', 'Europe/Uzhgorod', 'Europe/Zaporozhye'],
+  KZ: ['Asia/Almaty', 'Asia/Qyzylorda', 'Asia/Aqtobe', 'Asia/Oral', 'Asia/Atyrau', 'Asia/Qostanay', 'Asia/Aqtau'],
   BY: ['Europe/Minsk'],
+  UZ: ['Asia/Tashkent', 'Asia/Samarkand'],
+  GE: ['Asia/Tbilisi'],
+  AM: ['Asia/Yerevan'],
+  AZ: ['Asia/Baku'],
+  IT: ['Europe/Rome'],
+  ES: ['Europe/Madrid', 'Atlantic/Canary'],
+  SE: ['Europe/Stockholm'],
+  FI: ['Europe/Helsinki'],
+  CZ: ['Europe/Prague'],
+  AT: ['Europe/Vienna'],
+  CH: ['Europe/Zurich'],
+  IL: ['Asia/Jerusalem', 'Asia/Tel_Aviv'],
+  AE: ['Asia/Dubai'],
   CN: ['Asia/Shanghai', 'Asia/Urumqi'],
   JP: ['Asia/Tokyo'],
   KR: ['Asia/Seoul'],
@@ -187,14 +207,16 @@ export async function runGeoEnvLayer({
     });
   }
 
-  // 3. WebRTC ICE candidate IP leak vs HTTP IP check
+  // 3. WebRTC ICE candidate IP leak vs HTTP IP check (compare same IP protocol family to avoid dual-stack IPv4/IPv6 false positives)
   const webrtc = geo.webrtc || {};
   const publicRtcIps = Array.isArray(webrtc.publicIps)
     ? [...new Set(webrtc.publicIps.map(normalizeIp).filter((ip) => ip && !isLoopbackOrPrivate(ip)))]
     : [];
+  const httpIsV6 = httpIp.includes(':');
+  const sameFamilyRtcIps = publicRtcIps.filter((ip) => ip.includes(':') === httpIsV6);
 
-  if (publicRtcIps.length > 0 && !isLoopbackOrPrivate(httpIp)) {
-    const matchesHttpIp = publicRtcIps.includes(httpIp);
+  if (sameFamilyRtcIps.length > 0 && !isLoopbackOrPrivate(httpIp)) {
+    const matchesHttpIp = sameFamilyRtcIps.includes(httpIp);
     if (!matchesHttpIp) {
       rawScore += 40;
       checks.push({
@@ -202,8 +224,8 @@ export async function runGeoEnvLayer({
         title: 'Сверка WebRTC IP с HTTP IP (детект VPN/прокси)',
         status: 'fail',
         score: 40,
-        detail: `Утечка реального IP через WebRTC: HTTP IP=${httpIp}, WebRTC srflx IP=${publicRtcIps.join(', ')}`,
-        evidence: { httpIp, publicRtcIps },
+        detail: `Утечка реального IP через WebRTC: HTTP IP=${httpIp}, WebRTC srflx IP=${sameFamilyRtcIps.join(', ')}`,
+        evidence: { httpIp, publicRtcIps: sameFamilyRtcIps },
       });
     } else {
       checks.push({
@@ -212,10 +234,11 @@ export async function runGeoEnvLayer({
         status: 'pass',
         score: 0,
         detail: `WebRTC IP совпадает с HTTP IP (${httpIp})`,
-        evidence: { httpIp, publicRtcIps },
+        evidence: { httpIp, publicRtcIps: sameFamilyRtcIps },
       });
     }
   } else {
+    const dualStackOnly = publicRtcIps.length > 0 && sameFamilyRtcIps.length === 0 && !isLoopbackOrPrivate(httpIp);
     checks.push({
       id: 'webrtc_ip_leak',
       title: 'Сверка WebRTC IP с HTTP IP (детект VPN/прокси)',
@@ -223,7 +246,9 @@ export async function runGeoEnvLayer({
       score: 0,
       detail: isLoopbackOrPrivate(httpIp)
         ? `Не проверено: локальный адрес (${httpIp}). Включите авто-определение внешнего IP в настройках для сверки WebRTC.`
-        : 'Не проверено: браузер скрыл публичный WebRTC IP (mDNS / политика приватности)',
+        : dualStackOnly
+          ? `Не проверено: WebRTC вернул только ${httpIsV6 ? 'IPv4' : 'IPv6'}, а HTTP-запрос пришёл по ${httpIsV6 ? 'IPv6' : 'IPv4'} (dual-stack провайдер)`
+          : 'Не проверено: браузер скрыл публичный WebRTC IP (mDNS / политика приватности)',
       evidence: { httpIp, publicRtcIps, localCount: Array.isArray(webrtc.localIps) ? webrtc.localIps.length : 0 },
     });
   }
@@ -252,15 +277,32 @@ export async function runGeoEnvLayer({
 
   if (geoTimezone && tz && geoOffset !== null && clientOffset !== null) {
     if (Math.abs(geoOffset - clientOffset) > 120) {
-      rawScore += 32;
-      checks.push({
-        id: 'geo_tz_match',
-        title: 'Соответствие GeoIP и часового пояса браузера',
-        status: 'fail',
-        score: 32,
-        detail: `Разрыв GeoIP и часового пояса: IP-гео=${geoCountry || '?'} (${geoTimezone}), браузер="${tz}"`,
-        evidence: { geoCountry, geoTimezone, clientTimezone: tz, geoOffset, clientOffset },
-      });
+      const sameCountryAllowed =
+        geoCountry &&
+        COUNTRY_TZ_PREFIXES[geoCountry] &&
+        COUNTRY_TZ_PREFIXES[geoCountry].some((prefix) => tz === prefix || tz.startsWith(prefix));
+      if (sameCountryAllowed) {
+        // Multi-timezone countries (RU/US/CA/AU/KZ/BR): mobile carrier IPs often geolocate to the capital while staying in the same country
+        rawScore += 10;
+        checks.push({
+          id: 'geo_tz_match',
+          title: 'Соответствие GeoIP и часового пояса браузера',
+          status: 'warn',
+          score: 10,
+          detail: `Страна по IP (${geoCountry}) совпадает с часовым поясом (${tz}), но город GeoIP отличается (${geoTimezone}) — возможен мобильный оператор`,
+          evidence: { geoCountry, geoTimezone, clientTimezone: tz, geoOffset, clientOffset, sameCountry: true },
+        });
+      } else {
+        rawScore += 32;
+        checks.push({
+          id: 'geo_tz_match',
+          title: 'Соответствие GeoIP и часового пояса браузера',
+          status: 'fail',
+          score: 32,
+          detail: `Разрыв GeoIP и часового пояса: IP-гео=${geoCountry || '?'} (${geoTimezone}), браузер="${tz}"`,
+          evidence: { geoCountry, geoTimezone, clientTimezone: tz, geoOffset, clientOffset },
+        });
+      }
     } else {
       checks.push({
         id: 'geo_tz_match',

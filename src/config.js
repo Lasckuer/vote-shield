@@ -50,6 +50,7 @@ export const DEFAULT_SETTINGS = {
   blockMode: 'silent_block', // 'silent_block' | 'hard_block'
   riskThreshold: 50,
   flagThreshold: 25,
+  manualReviewEnabled: true, // send uncertain votes (gray zone / partial fail) to admin manual review queue
   powDifficulty: 3, // leading hex zeros in SHA-256
   rateLimitWindowSec: 60,
   rateLimitMaxPerIp: 3,

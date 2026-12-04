@@ -158,7 +158,15 @@ export async function buildAdminGraphView(repo) {
       const existing = voteByEmail.get(v.canonicalEmail);
       existing.voteCount++;
       existing.riskScore = Math.max(existing.riskScore, v.riskScore);
-      if (v.verdict.includes('blocked')) existing.verdict = v.verdict;
+      const severity = (verdict) => {
+        if (!verdict) return 0;
+        if (verdict.includes('blocked') || verdict === 'manual_rejected') return 3;
+        if (verdict === 'manual_review' || verdict === 'flagged') return 2;
+        return 1;
+      };
+      if (severity(v.verdict) >= severity(existing.verdict)) {
+        existing.verdict = v.verdict;
+      }
     }
   }
 

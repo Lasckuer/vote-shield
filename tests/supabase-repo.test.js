@@ -532,3 +532,221 @@ test('Default Express export from src/server.js boots lazily for Vercel zero-con
     else process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
   }
 });
+
+test('Supabase adapter supports manual review, single vote deletion with graph orphan pruning, and pre-migration schema fallback', async () => {
+  const mockClient = createMockSupabaseClient();
+  const repo = createSupabaseRepo({ client: mockClient });
+  const srv = await startServer({
+    port: 0,
+    repo,
+    adminPassword: 'supa-review-password',
+    dnsResolver: mockDnsOk,
+  });
+
+  try {
+    await repo.saveSettings({ powDifficulty: 2, manualReviewEnabled: true });
+
+    const loginRes = await fetch(`${srv.url}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'supa-review-password' }),
+    });
+    const adminCookie = extractCookieHeader(loginRes);
+
+    const baseHeaders = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Accept-Language': 'ru-RU,ru;q=0.9',
+      'Sec-Fetch-Site': 'same-origin',
+      'Sec-Fetch-Mode': 'cors',
+      'X-Forwarded-For': '198.18.88.10',
+    };
+
+    const makeBody = (ch, email, salt) => ({
+      email,
+      website: '',
+      challenge: { nonce: ch.nonce, sig: ch.sig, solution: solvePowSync(ch.nonce, ch.difficulty) },
+      fingerprint: {
+        canvasHash: `c_${salt}`,
+        webgl: { supported: true, vendor: 'NVIDIA', renderer: 'ANGLE (NVIDIA RTX)', hash: `w_${salt}` },
+        audioHash: `a_${salt}`,
+        fontsCount: 20,
+        fontsHash: `f_${salt}`,
+        hardware: { cores: 8, memory: 16, platform: 'Win32', maxTouchPoints: 0 },
+        screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelRatio: 1 },
+        automation: { webdriver: false, botGlobals: [], zeroOuterDimensions: false, languagesEmpty: false, tamperedPrototypes: false },
+      },
+      storage: {
+        localStorageId: `s_${salt}`,
+        sessionStorageId: `s_${salt}`,
+        indexedDbId: `s_${salt}`,
+        cacheId: `s_${salt}`,
+        restoredFromBackup: null,
+        storageBlocked: false,
+        quotaBytes: 4_000_000_000,
+        incognitoSuspected: false,
+      },
+      geoEnv: {
+        timezone: 'Europe/Moscow',
+        timezoneOffset: getExpectedJsOffsetMinutes('Europe/Moscow'),
+        language: 'ru-RU',
+        languages: ['ru-RU', 'ru'],
+        webrtc: { supported: true, localIps: [], publicIps: [], candidateTypes: ['host'] },
+      },
+      behavior: {
+        dwellTimeMs: 4200,
+        interactionTimeMs: 2800,
+        mouseMoves: 30,
+        mousePathLength: 520,
+        mouseStraightness: 0.74,
+        mouseSpeedStdDev: 0.35,
+        touchEvents: 0,
+        keystrokes: 16,
+        keyDwellMeanMs: 90,
+        keyFlightMeanMs: 140,
+        keyFlightStdDev: 35,
+        pasted: false,
+        focusCount: 1,
+        clickTrusted: true,
+        submitTrusted: true,
+      },
+    });
+
+    // Vote 1: uncertain (GeoIP US vs Moscow -> manual_review)
+    const ch1Res = await fetch(`${srv.url}/api/challenge`, { headers: baseHeaders });
+    const cookie1 = extractCookieHeader(ch1Res);
+    const ch1 = await ch1Res.json();
+    await fetch(`${srv.url}/api/vote`, {
+      method: 'POST',
+      headers: {
+        ...baseHeaders,
+        'Content-Type': 'application/json',
+        Cookie: cookie1,
+        'X-Vercel-IP-Country': 'US',
+        'X-Vercel-IP-Timezone': 'America%2FNew_York',
+      },
+      body: JSON.stringify(makeBody(ch1, 'supa.review1@example.com', 'r1')),
+    });
+
+    // Vote 2: shares IP 198.18.88.10 with Vote 1 so IP node must survive when Vote 1 is deleted, while Vote 1's exclusive email/device/storage nodes must be pruned!
+    const ch2Res = await fetch(`${srv.url}/api/challenge`, { headers: baseHeaders });
+    const cookie2 = extractCookieHeader(ch2Res);
+    const ch2 = await ch2Res.json();
+    await fetch(`${srv.url}/api/vote`, {
+      method: 'POST',
+      headers: { ...baseHeaders, 'Content-Type': 'application/json', Cookie: cookie2 },
+      body: JSON.stringify(makeBody(ch2, 'supa.review2@example.com', 'r2')),
+    });
+
+    const pending = await (
+      await fetch(`${srv.url}/api/admin/attempts?verdict=manual_review`, { headers: { Cookie: adminCookie } })
+    ).json();
+    assert.equal(pending.total, 1);
+    const v1Id = pending.items[0].id;
+
+    // Approve & reject via Supabase adapter
+    const rev1 = await (
+      await fetch(`${srv.url}/api/admin/attempts/${v1Id}/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ decision: 'approve', note: 'OK Supabase' }),
+      })
+    ).json();
+    assert.equal(rev1.attempt.verdict, 'accepted');
+    assert.equal(rev1.attempt.reviewStatus, 'approved');
+
+    // Delete Vote 1 via Supabase adapter
+    const del1 = await fetch(`${srv.url}/api/admin/attempts/${v1Id}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(del1.status, 200);
+
+    // Exclusive nodes of Vote 1 pruned, shared IP node preserved for Vote 2!
+    const remainingNodeIds = mockClient.tables.graph_nodes.map((n) => n.id);
+    assert.ok(!remainingNodeIds.includes('email:supa.review1@example.com'));
+    assert.ok(remainingNodeIds.includes('email:supa.review2@example.com'));
+    assert.ok(remainingNodeIds.includes('ip:198.18.88.10'));
+
+    // Pre-migration schema fallback test: simulate Supabase without review_status column
+    const legacyClient = createMockSupabaseClient();
+    const origFrom = legacyClient.from.bind(legacyClient);
+    const schemaError = { message: "Could not find the 'review_status' column of 'votes' in the schema cache" };
+    legacyClient.from = (table) => {
+      const q = origFrom(table);
+      if (table !== 'votes') return q;
+      const origInsert = q.insert.bind(q);
+      const origUpdate = q.update.bind(q);
+      const origSelect = q.select.bind(q);
+      const origEq = q.eq.bind(q);
+      let failSchema = false;
+      q.insert = (rows) => {
+        const arr = Array.isArray(rows) ? rows : [rows];
+        if (arr.some((r) => 'review_status' in r)) failSchema = true;
+        return origInsert(rows);
+      };
+      q.update = (patch) => {
+        if ('review_status' in patch) failSchema = true;
+        return origUpdate(patch);
+      };
+      q.select = (cols, opts) => {
+        if (typeof cols === 'string' && cols.includes('review_status')) failSchema = true;
+        return origSelect(cols, opts);
+      };
+      q.eq = (col, val) => {
+        if (col === 'review_status') failSchema = true;
+        return origEq(col, val);
+      };
+      const origThen = q.then.bind(q);
+      q.then = (resolve, reject) => {
+        if (failSchema) return resolve({ data: null, error: schemaError });
+        return origThen(resolve, reject);
+      };
+      return q;
+    };
+
+    const legacyRepo = createSupabaseRepo({ client: legacyClient });
+    const legacyId = await legacyRepo.insertVote({
+      createdAt: new Date().toISOString(),
+      createdAtMs: Date.now(),
+      rawEmail: 'legacy.supa@example.com',
+      canonicalEmail: 'legacy.supa@example.com',
+      emailDomain: 'example.com',
+      emailPrefixPattern: null,
+      ip: '198.18.88.50',
+      subnet: '198.18.88.0/24',
+      deviceHash: 'dev_leg',
+      canvasHash: null,
+      webglHash: null,
+      audioHash: null,
+      storageToken: 'st_leg',
+      cookieToken: 'ck_leg',
+      verdict: 'manual_review',
+      originalVerdict: 'manual_review',
+      reviewStatus: 'pending',
+      reviewedAt: null,
+      reviewNote: null,
+      userVisibleResult: 'accepted',
+      riskScore: 30,
+      riskThreshold: 50,
+      primaryBlockingLayer: null,
+      blockingReason: 'test',
+      passedLayers: 5,
+      failedLayers: 1,
+      layerResults: [],
+      telemetry: {},
+    });
+    const reviewedLegacy = await legacyRepo.reviewVote(legacyId, { decision: 'approve', note: 'Fallback works' });
+    assert.equal(reviewedLegacy.verdict, 'accepted');
+    assert.equal(reviewedLegacy.reviewStatus, 'approved');
+    assert.equal(reviewedLegacy.reviewNote, 'Fallback works');
+
+    const legacyApproved = await legacyRepo.listVotes({ verdict: 'manually_approved' });
+    assert.equal(legacyApproved.total, 1);
+
+    const legacyStats = await legacyRepo.getStats();
+    assert.equal(legacyStats.manuallyApproved, 1);
+  } finally {
+    await new Promise((resolve) => srv.server.close(resolve));
+    await repo.close();
+  }
+});

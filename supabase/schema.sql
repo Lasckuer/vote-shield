@@ -40,8 +40,18 @@ CREATE TABLE IF NOT EXISTS public.votes (
   passed_layers INTEGER NOT NULL,
   failed_layers INTEGER NOT NULL,
   layer_results_json TEXT NOT NULL,
-  telemetry_json TEXT NOT NULL
+  telemetry_json TEXT NOT NULL,
+  review_status TEXT,
+  reviewed_at TEXT,
+  review_note TEXT,
+  original_verdict TEXT
 );
+
+-- Идемпотентная миграция для уже существующей БД (поля ручной проверки)
+ALTER TABLE public.votes ADD COLUMN IF NOT EXISTS review_status TEXT;
+ALTER TABLE public.votes ADD COLUMN IF NOT EXISTS reviewed_at TEXT;
+ALTER TABLE public.votes ADD COLUMN IF NOT EXISTS review_note TEXT;
+ALTER TABLE public.votes ADD COLUMN IF NOT EXISTS original_verdict TEXT;
 
 CREATE TABLE IF NOT EXISTS public.graph_nodes (
   id TEXT PRIMARY KEY,
@@ -87,6 +97,7 @@ CREATE INDEX IF NOT EXISTS idx_votes_storage_token ON public.votes(storage_token
 CREATE INDEX IF NOT EXISTS idx_votes_cookie_token ON public.votes(cookie_token);
 CREATE INDEX IF NOT EXISTS idx_votes_created_at_ms ON public.votes(created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_votes_prefix ON public.votes(email_prefix_pattern);
+CREATE INDEX IF NOT EXISTS idx_votes_review_status ON public.votes(review_status);
 CREATE INDEX IF NOT EXISTS idx_graph_edges_source ON public.graph_edges(source);
 CREATE INDEX IF NOT EXISTS idx_graph_edges_target ON public.graph_edges(target);
 CREATE INDEX IF NOT EXISTS idx_graph_edges_vote_id ON public.graph_edges(vote_id);

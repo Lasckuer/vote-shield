@@ -40,7 +40,8 @@ export async function runStorageLayer({ req, body, repo, secretKey, issuedCookie
 
   const clientTokens = [localStorageId, sessionStorageId, indexedDbId, cacheId].filter(Boolean);
   const allTokens = [...new Set([cookieId, ...clientTokens].filter(Boolean))];
-  const primaryStorageToken = localStorageId || indexedDbId || cacheId || sessionStorageId || cookieId || null;
+  // Prioritize resilient backup stores (IndexedDB / Cache API) over easily tampered localStorage
+  let primaryStorageToken = indexedDbId || cacheId || localStorageId || sessionStorageId || cookieId || null;
 
   // 1. Check if ANY storage token (cookie, localStorage, sessionStorage, IndexedDB, Cache) already voted
   const priorMatches = await repo.findVotesByStorageTokens(allTokens);
@@ -52,6 +53,11 @@ export async function runStorageLayer({ req, body, repo, secretKey, issuedCookie
     for (const m of priorMatches) {
       if (m.storage_token) seenSet.add(m.storage_token);
       if (m.cookie_token) seenSet.add(m.cookie_token);
+    }
+    // Ensure relation graph links to the exact matched persistent token even if another store was tampered
+    const matchedClientToken = [indexedDbId, cacheId, localStorageId, sessionStorageId].find((t) => t && seenSet.has(t));
+    if (matchedClientToken) {
+      primaryStorageToken = matchedClientToken;
     }
     if (cookieId && seenSet.has(cookieId)) matchedStores.push('HttpOnly Cookie');
     if (localStorageId && seenSet.has(localStorageId)) matchedStores.push('localStorage');

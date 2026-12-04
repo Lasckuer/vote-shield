@@ -133,7 +133,10 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken, smtpDef
 
   router.get('/stats', requireAdmin, async (req, res, next) => {
     try {
-      const [stats, settings] = await Promise.all([repo.getStats(), repo.getSettings()]);
+      const [stats, settings] = await Promise.all([
+        repo.getStats(),
+        repo.getSettings({ bypassCache: true }),
+      ]);
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         layersMeta: LAYERS,
@@ -142,6 +145,7 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken, smtpDef
           blockMode: settings.blockMode,
           riskThreshold: settings.riskThreshold,
           flagThreshold: settings.flagThreshold,
+          manualReviewEnabled: settings.manualReviewEnabled !== false,
         },
       });
     } catch (err) {
@@ -177,7 +181,55 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken, smtpDef
       if (!attempt) {
         return res.status(404).json({ ok: false, error: 'Запись не найдена' });
       }
+      res.setHeader('Cache-Control', 'no-store');
       return res.json(attempt);
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  router.post('/attempts/:id/review', requireAdmin, async (req, res, next) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ ok: false, error: 'Некорректный ID попытки' });
+      }
+      const decision = typeof req.body?.decision === 'string' ? req.body.decision.trim() : '';
+      if (!['approve', 'reject', 'reset_pending'].includes(decision)) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Укажите корректное решение ручной проверки: approve, reject или reset_pending.',
+        });
+      }
+      const note = typeof req.body?.note === 'string' ? req.body.note : '';
+      const updated = await repo.reviewVote(id, { decision, note });
+      if (!updated) {
+        return res.status(404).json({ ok: false, error: 'Запись не найдена' });
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({ ok: true, attempt: updated });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  router.delete('/attempts/:id', requireAdmin, async (req, res, next) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ ok: false, error: 'Некорректный ID попытки' });
+      }
+      const result = await repo.deleteVoteById(id);
+      if (!result?.deleted) {
+        return res.status(404).json({ ok: false, error: 'Запись не найдена' });
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({
+        ok: true,
+        deletedId: result.id,
+        rawEmail: result.rawEmail,
+        canonicalEmail: result.canonicalEmail,
+      });
     } catch (err) {
       return next(err);
     }
@@ -220,6 +272,9 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken, smtpDef
       if (input.flagThreshold !== undefined) {
         const n = Number(input.flagThreshold);
         if (Number.isFinite(n) && n >= 5 && n <= 95) sanitized.flagThreshold = n;
+      }
+      if (typeof input.manualReviewEnabled === 'boolean') {
+        sanitized.manualReviewEnabled = input.manualReviewEnabled;
       }
       if (input.powDifficulty !== undefined) {
         const n = Number(input.powDifficulty);
@@ -386,7 +441,7 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken, smtpDef
   router.get('/dev-otps', requireAdmin, async (req, res, next) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const settings = await repo.getSettings();
+      const settings = await repo.getSettings({ bypassCache: true });
       if (settings.smtpMode !== 'dev_log' || typeof repo.listRecentDevOtps !== 'function') {
         return res.json({ enabled: false, items: [] });
       }

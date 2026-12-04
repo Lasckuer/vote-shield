@@ -30,6 +30,12 @@ export function hydrateVoteRow(row) {
   } catch {
     telemetry = {};
   }
+  const fallbackReview = telemetry && typeof telemetry === 'object' ? telemetry._manualReview || null : null;
+  const reviewStatus = row.review_status ?? fallbackReview?.reviewStatus ?? null;
+  const reviewedAt = row.reviewed_at ?? fallbackReview?.reviewedAt ?? null;
+  const reviewNote = row.review_note ?? fallbackReview?.reviewNote ?? null;
+  const originalVerdict = row.original_verdict ?? fallbackReview?.originalVerdict ?? null;
+
   return {
     id: Number(row.id),
     createdAt: row.created_at,
@@ -47,6 +53,10 @@ export function hydrateVoteRow(row) {
     storageToken: row.storage_token,
     cookieToken: row.cookie_token,
     verdict: row.verdict,
+    originalVerdict,
+    reviewStatus,
+    reviewedAt,
+    reviewNote,
     userVisibleResult: row.user_visible_result,
     riskScore: Number(row.risk_score),
     riskThreshold: Number(row.risk_threshold),
@@ -64,6 +74,9 @@ export function summarizeVoteStats(rows) {
     totalAttempts: rows.length,
     accepted: 0,
     flagged: 0,
+    manualReview: 0,
+    manuallyApproved: 0,
+    manualRejected: 0,
     silentBlocked: 0,
     hardBlocked: 0,
     totalBlocked: 0,
@@ -77,9 +90,24 @@ export function summarizeVoteStats(rows) {
   let riskSum = 0;
   for (const r of rows) {
     riskSum += Number(r.risk_score || 0);
+    let effectiveReviewStatus = r.review_status || null;
+    if (!effectiveReviewStatus && r.telemetry_json) {
+      try {
+        const t = JSON.parse(r.telemetry_json);
+        effectiveReviewStatus = t?._manualReview?.reviewStatus || null;
+      } catch {
+        // ignore
+      }
+    }
+    if (effectiveReviewStatus === 'approved') summary.manuallyApproved++;
+
     if (r.verdict === 'accepted') summary.accepted++;
     else if (r.verdict === 'flagged') summary.flagged++;
-    else if (r.verdict === 'silent_blocked') {
+    else if (r.verdict === 'manual_review') summary.manualReview++;
+    else if (r.verdict === 'manual_rejected') {
+      summary.manualRejected++;
+      summary.totalBlocked++;
+    } else if (r.verdict === 'silent_blocked') {
       summary.silentBlocked++;
       summary.totalBlocked++;
     } else if (r.verdict === 'hard_blocked') {
