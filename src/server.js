@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -6,6 +7,18 @@ import { getEnvConfig, ROOT_DIR } from './config.js';
 import { initDatabase } from './db.js';
 import { createVoteRouter } from './routes/vote.js';
 import { createAdminRouter } from './routes/admin.js';
+
+const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
+const VOTE_INDEX_CANDIDATES = [
+  path.join(process.cwd(), 'public', 'index.html'),
+  path.join(SERVER_DIR, '..', 'public', 'index.html'),
+  path.join(SERVER_DIR, 'public', 'index.html'),
+];
+const ADMIN_INDEX_CANDIDATES = [
+  path.join(process.cwd(), 'public', 'admin', 'index.html'),
+  path.join(SERVER_DIR, '..', 'public', 'admin', 'index.html'),
+  path.join(SERVER_DIR, 'public', 'admin', 'index.html'),
+];
 
 export function createApp(overrides = {}) {
   const cfg = getEnvConfig(overrides);
@@ -85,11 +98,25 @@ export function createApp(overrides = {}) {
     );
   }
 
-  const publicDir = path.join(ROOT_DIR, 'public');
+  const publicDir =
+    [
+      path.join(ROOT_DIR, 'public'),
+      path.join(process.cwd(), 'public'),
+      path.join(SERVER_DIR, 'public'),
+    ].find((dir) => fs.existsSync(dir)) || path.join(ROOT_DIR, 'public');
+
   app.use(express.static(publicDir, { extensions: ['html'] }));
 
-  app.get('/admin', (req, res) => {
-    res.sendFile(path.join(publicDir, 'admin', 'index.html'));
+  app.get('/', (req, res) => {
+    const file = VOTE_INDEX_CANDIDATES.find((p) => fs.existsSync(p));
+    if (file) return res.sendFile(file);
+    return res.redirect(307, '/index.html');
+  });
+
+  app.get(['/admin', '/admin/'], (req, res) => {
+    const file = ADMIN_INDEX_CANDIDATES.find((p) => fs.existsSync(p));
+    if (file) return res.sendFile(file);
+    return res.redirect(307, '/admin/index.html');
   });
 
   // JSON error handler
