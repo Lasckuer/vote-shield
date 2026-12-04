@@ -132,3 +132,15 @@ if (isDirectRun) {
       process.exit(1);
     });
 }
+
+// Zero-config Express entrypoint for Vercel (lazily initializes DB on first request)
+const vercelApp = express();
+let cachedApp = null;
+vercelApp.use((req, res, next) => {
+  if (!cachedApp) {
+    cachedApp = createApp().app;
+  }
+  return cachedApp(req, res, next);
+});
+
+export default vercelApp;

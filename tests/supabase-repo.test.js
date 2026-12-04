@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { createSupabaseRepo } from '../src/db-supabase.js';
-import { startServer } from '../src/server.js';
+import defaultApp, { startServer } from '../src/server.js';
 import { solvePowSync } from '../src/engine/challenge.js';
 import { getExpectedJsOffsetMinutes } from '../src/engine/layers/geoEnv.js';
 
@@ -459,5 +460,32 @@ test('Vercel runtime without Supabase env vars returns HTTP 503 JSON instead of 
     if (srv) await new Promise((resolve) => srv.server.close(resolve));
     if (prevVercel === undefined) delete process.env.VERCEL;
     else process.env.VERCEL = prevVercel;
+  }
+});
+
+test('Default Express export from src/server.js boots lazily for Vercel zero-config routing', async () => {
+  const prevVercel = process.env.VERCEL;
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  process.env.VERCEL = '1';
+  process.env.SUPABASE_URL = 'https://example.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-service-role-key';
+
+  const server = http.createServer(defaultApp);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.deepEqual(body, { ok: true, storage: 'supabase' });
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
   }
 });
