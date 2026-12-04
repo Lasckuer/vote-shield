@@ -520,6 +520,35 @@ test('Strict cross-checks fail Layer 1 (IP) & Layer 4 (Geo/Env) for different em
     assert.equal(getCheck(rVpn, 'geo_env', 'geo_env_cross_account').status, 'fail');
     assert.equal(getLayer(rVpn, 'geo_env').status, 'failed');
 
+    // 3b. Switching browser UI language (RU -> EN) on same IP + same timezone MUST STILL fail geo_env_cross_account!
+    const langSwitch = await makeCleanSubmission(repo, {
+      ip: '127.0.0.1',
+      email: 'dmitry.novikov@example.com',
+      headers: { 'accept-language': 'en-US,en;q=0.9' },
+      geoEnv: {
+        timezone: 'Europe/Moscow',
+        timezoneOffset: getExpectedJsOffsetMinutes('Europe/Moscow'),
+        language: 'en-US',
+        languages: ['en-US', 'en'],
+        webrtc: { supported: true, localIps: [], publicIps: [], candidateTypes: [] },
+      },
+    });
+    const rLangSwitch = await evaluateVoteAttempt({ ...langSwitch, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(getCheck(rLangSwitch, 'geo_env', 'geo_env_cross_account').status, 'fail');
+
+    // 3c. Missing geoEnv & missing storage tokens honestly report 'unverified' (NOT 'pass')
+    const missingTelemetry = await makeCleanSubmission(repo, {
+      ip: '198.18.55.9',
+      email: 'pavel.morozov@example.com',
+      geoEnv: null,
+      storage: {},
+      rawCookie: '',
+    });
+    const rMissing = await evaluateVoteAttempt({ ...missingTelemetry, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(getCheck(rMissing, 'geo_env', 'geo_env_cross_account').status, 'unverified');
+    assert.equal(getCheck(rMissing, 'storage', 'storage_reuse').status, 'unverified');
+    assert.equal(getCheck(rMissing, 'storage', 'storage_desync').status, 'unverified');
+
     // 4. Localhost autoDetectLocalExternalIp resolves external IP & GeoIP via fetchFn and verifies real GeoIP vs timezone
     const autoSettings = await repo.saveSettings({ autoDetectLocalExternalIp: true });
     const mockExternalFetch = async () => ({
@@ -573,11 +602,26 @@ test('Email authenticity detector catches random/gibberish/junk/typosquat emails
       'ivan.petrov@gamil.com',
       'k9x2m7q4p8w1@gmail.com',
       'someone@domain.invalid',
+      // Previously bypassed patterns (dotted gibberish, keyboard mash, prefix+gibberish, dummy combos, 1-edit typosquats)
+      'xk.qz.pv@gmail.com',
+      'qwe.asd.zxc@gmail.com',
+      'a.xkqzpvnm@gmail.com',
+      'k9x2.m7q4.p8w1@gmail.com',
+      'dfg123hjkl456@gmail.com',
+      'asdasd1@gmail.com',
+      'qwer7890@gmail.com',
+      '91827364a@gmail.com',
+      'test_user@gmail.com',
+      'fake_account@yandex.ru',
+      'random_mail@mail.ru',
+      'ivan.petrov@gmaik.com',
+      'elena@yandec.ru',
+      'sergey@maik.ru',
     ];
 
     for (let i = 0; i < junkEmails.length; i++) {
       const sub = await makeCleanSubmission(repo, {
-        ip: `198.18.70.${i + 1}`,
+        ip: `198.18.${100 + i}.1`,
         email: junkEmails[i],
       });
       const res = await evaluateVoteAttempt({ ...sub, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
@@ -592,11 +636,18 @@ test('Email authenticity detector catches random/gibberish/junk/typosquat emails
       'dmitry.krylov@mail.ru',
       'vstrecha.moscow@example.com',
       'olga.sokolova@outlook.com',
+      'alex.k@mail.com',
+      'support@company.ru',
+      'boris.kh@bk.ru',
+      'vzglyad@yandex.ru',
+      'khrushchev@mail.ru',
+      'anna.li@icloud.com',
+      '284910375@qq.com',
     ];
 
     for (let i = 0; i < realEmails.length; i++) {
       const sub = await makeCleanSubmission(repo, {
-        ip: `198.18.71.${i + 1}`,
+        ip: `198.18.${150 + i}.1`,
         email: realEmails[i],
       });
       const res = await evaluateVoteAttempt({ ...sub, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });

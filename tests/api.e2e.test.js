@@ -412,7 +412,7 @@ test('E2E 6-digit Email OTP flow, SMTP settings masking, test-email, wrong-code 
     const storedRaw = await srv.repo.getSettings();
     assert.equal(storedRaw.smtpPass, 'super-secret-smtp-pass');
 
-    // 2. Test SMTP endpoint works
+    // 2. Test SMTP endpoint works with saved settings AND with unsaved draft smtpConfig (preserving saved password)
     const smtpTestRes = await fetch(`${srv.url}/api/admin/smtp/test`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
@@ -420,6 +420,27 @@ test('E2E 6-digit Email OTP flow, SMTP settings masking, test-email, wrong-code 
     });
     assert.equal(smtpTestRes.status, 200);
     assert.equal(sentEmails.length, 1);
+
+    const smtpDraftRes = await fetch(`${srv.url}/api/admin/smtp/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        to: 'admin.draft@example.org',
+        smtpConfig: {
+          smtpMode: 'smtp',
+          smtpHost: 'smtp.draft-preview.org',
+          smtpPort: 465,
+          smtpSecure: true,
+          smtpUser: 'draft@example.org',
+          smtpPass: '',
+          smtpFrom: 'Draft <draft@example.org>',
+        },
+      }),
+    });
+    assert.equal(smtpDraftRes.status, 200);
+    assert.equal(sentEmails.length, 2);
+    assert.ok(sentEmails[1].text.includes('smtp.draft-preview.org:465'));
+    assert.equal(sentEmails[1].from, 'Draft <draft@example.org>');
 
     // 3. Challenge reports requireEmailOtp: true
     const chRes = await fetch(`${srv.url}/api/challenge`, {
@@ -443,7 +464,7 @@ test('E2E 6-digit Email OTP flow, SMTP settings masking, test-email, wrong-code 
       body: JSON.stringify({ email: 'asdfghjkl@gmail.com' }),
     });
     assert.equal(junkOtp.status, 400);
-    assert.equal(sentEmails.length, 1); // no email sent for junk/disposable!
+    assert.equal(sentEmails.length, 2); // no email sent for junk/disposable!
 
     // 5. Valid email OTP request sends 6-digit code and does not expose code in HTTP JSON
     const reqOtpRes = await fetch(`${srv.url}/api/email-otp/request`, {
@@ -455,8 +476,8 @@ test('E2E 6-digit Email OTP flow, SMTP settings masking, test-email, wrong-code 
     const otpResp = await reqOtpRes.json();
     assert.equal(otpResp.ok, true);
     assert.ok(otpResp.otpId);
-    assert.equal(sentEmails.length, 2);
-    const codeMatch = sentEmails[1].text.match(/\b(\d{6})\b/);
+    assert.equal(sentEmails.length, 3);
+    const codeMatch = sentEmails[2].text.match(/\b(\d{6})\b/);
     assert.ok(codeMatch, 'Expected 6-digit code in outgoing email');
     const code = codeMatch[1];
     assert.ok(!JSON.stringify(otpResp).includes(code), 'OTP code must never leak in public HTTP response');

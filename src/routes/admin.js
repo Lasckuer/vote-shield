@@ -3,6 +3,7 @@ import express from 'express';
 import { LAYERS } from '../config.js';
 import { buildAdminGraphView } from '../engine/graph.js';
 import { clearLocalExternalIpCache, extractClientIp } from '../engine/layers/network.js';
+import { clearEmailApiCache } from '../engine/emailVerifyApi.js';
 import { resolveEffectiveSmtpConfig, sendTestSmtpEmail } from '../engine/emailOtp.js';
 import { normalizeEmail } from '../engine/layers/emailGraph.js';
 
@@ -257,22 +258,28 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken, smtpDef
       }
       if (['none', 'ip-api', 'ipinfo'].includes(input.geoApiProvider)) {
         sanitized.geoApiProvider = input.geoApiProvider;
+        clearLocalExternalIpCache();
       }
       if (typeof input.geoApiKey === 'string') {
         sanitized.geoApiKey = input.geoApiKey.trim().slice(0, 200);
+        clearLocalExternalIpCache();
       }
       if (['none', 'abstract', 'kickbox', 'zerobounce', 'custom'].includes(input.emailApiProvider)) {
         sanitized.emailApiProvider = input.emailApiProvider;
+        clearEmailApiCache();
       }
       if (input.clearEmailApiKey === true) {
         sanitized.emailApiKey = '';
+        clearEmailApiCache();
       } else if (typeof input.emailApiKey === 'string' && input.emailApiKey.trim()) {
         sanitized.emailApiKey = input.emailApiKey.trim().slice(0, 250);
+        clearEmailApiCache();
       }
       if (typeof input.emailApiCustomUrl === 'string') {
         const u = input.emailApiCustomUrl.trim().slice(0, 300);
         if (!u || /^https?:\/\//i.test(u)) {
           sanitized.emailApiCustomUrl = u;
+          clearEmailApiCache();
         }
       }
       if (typeof input.requireEmailOtp === 'boolean') {
@@ -333,11 +340,27 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken, smtpDef
       if (!parsed.valid) {
         return res.status(400).json({ ok: false, error: 'Укажите корректный email получателя для тестового письма.' });
       }
-      const settings = await repo.getSettings({ bypassCache: true });
+      const savedSettings = await repo.getSettings({ bypassCache: true });
+      const draft = req.body?.smtpConfig && typeof req.body.smtpConfig === 'object' ? req.body.smtpConfig : null;
+      const effectiveSettings = { ...savedSettings };
+      if (draft) {
+        if (['smtp', 'dev_log'].includes(draft.smtpMode)) effectiveSettings.smtpMode = draft.smtpMode;
+        if (typeof draft.smtpHost === 'string') effectiveSettings.smtpHost = draft.smtpHost.trim().slice(0, 200);
+        if (draft.smtpPort !== undefined) {
+          const p = Number(draft.smtpPort);
+          if (Number.isInteger(p) && p >= 1 && p <= 65535) effectiveSettings.smtpPort = p;
+        }
+        if (typeof draft.smtpSecure === 'boolean') effectiveSettings.smtpSecure = draft.smtpSecure;
+        if (typeof draft.smtpUser === 'string') effectiveSettings.smtpUser = draft.smtpUser.trim().slice(0, 200);
+        if (typeof draft.smtpPass === 'string' && draft.smtpPass.length > 0) {
+          effectiveSettings.smtpPass = draft.smtpPass.slice(0, 300);
+        }
+        if (typeof draft.smtpFrom === 'string') effectiveSettings.smtpFrom = draft.smtpFrom.trim().slice(0, 200);
+      }
       try {
         const result = await sendTestSmtpEmail({
           to: parsed.rawEmail,
-          settings,
+          settings: effectiveSettings,
           smtpDefaults,
           mailTransport,
         });

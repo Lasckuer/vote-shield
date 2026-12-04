@@ -12,7 +12,7 @@ function stdDev(arr) {
   return Math.sqrt(variance);
 }
 
-export function createBehaviorTracker({ formEl, emailInputEl, submitBtnEl }) {
+export function createBehaviorTracker({ formEl, emailInputEl, otpInputEl = null, submitBtnEl }) {
   const startTime = performance.now();
   let firstInteractionTime = null;
 
@@ -97,6 +97,12 @@ export function createBehaviorTracker({ formEl, emailInputEl, submitBtnEl }) {
   emailInputEl.addEventListener('keyup', onKeyUp);
   emailInputEl.addEventListener('paste', onPaste);
   emailInputEl.addEventListener('focus', onFocus);
+  if (otpInputEl) {
+    otpInputEl.addEventListener('keydown', onKeyDown);
+    otpInputEl.addEventListener('keyup', onKeyUp);
+    otpInputEl.addEventListener('paste', onPaste);
+    otpInputEl.addEventListener('focus', onFocus);
+  }
   submitBtnEl.addEventListener('click', onBtnClick);
 
   return {

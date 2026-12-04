@@ -109,6 +109,7 @@ emailInput.addEventListener('invalid', () => {
 const behaviorTracker = createBehaviorTracker({
   formEl: form,
   emailInputEl: emailInput,
+  otpInputEl: otpCodeInput,
   submitBtnEl: voteBtn,
 });
 
@@ -171,6 +172,9 @@ function resetOtpStep() {
   if (otpCodeInput) {
     otpCodeInput.value = '';
     otpCodeInput.required = false;
+    otpCodeInput.classList.remove('user-invalid-fallback');
+    otpCodeInput.setAttribute('aria-invalid', 'false');
+    linkError(otpCodeInput, false);
   }
   emailInput.readOnly = false;
   syncSubmitButtonLabel();
@@ -197,10 +201,30 @@ function showFeedbackInfo(msg) {
   feedbackEl.hidden = false;
 }
 
+function syncOtpAria() {
+  if (!otpCodeInput) return;
+  const invalid = supportsUserInvalid
+    ? otpCodeInput.matches(':user-invalid') || otpCodeInput.classList.contains('user-invalid-fallback')
+    : otpCodeInput.classList.contains('user-invalid-fallback');
+  otpCodeInput.setAttribute('aria-invalid', invalid ? 'true' : 'false');
+  linkError(otpCodeInput, invalid);
+}
+
 if (otpCodeInput) {
+  otpCodeInput.setAttribute('aria-invalid', 'false');
   otpCodeInput.addEventListener('input', () => {
     const cleaned = otpCodeInput.value.replace(/\D+/g, '').slice(0, 6);
     if (otpCodeInput.value !== cleaned) otpCodeInput.value = cleaned;
+    if (otpCodeInput.validity.valid) {
+      otpCodeInput.classList.remove('user-invalid-fallback');
+    }
+    syncOtpAria();
+  });
+  otpCodeInput.addEventListener('blur', () => {
+    if (otpCodeInput.required && !otpCodeInput.validity.valid) {
+      otpCodeInput.classList.add('user-invalid-fallback');
+    }
+    syncOtpAria();
   });
 }
 
@@ -332,12 +356,15 @@ form.addEventListener('submit', async (event) => {
 
   // Trigger native validation & :user-invalid styling
   if (!form.checkValidity()) {
-    if (!supportsUserInvalid) {
-      emailInput.classList.add('user-invalid-fallback');
+    if (!emailInput.validity.valid) {
+      if (!supportsUserInvalid) emailInput.classList.add('user-invalid-fallback');
+      syncEmailAria(false);
+      emailInput.focus();
+    } else if (otpCodeInput && !otpStepEl?.hidden && !otpCodeInput.validity.valid) {
+      otpCodeInput.classList.add('user-invalid-fallback');
+      syncOtpAria();
+      otpCodeInput.focus();
     }
-    syncEmailAria(false);
-    if (!emailInput.validity.valid) emailInput.focus();
-    else if (otpCodeInput && !otpStepEl?.hidden && !otpCodeInput.validity.valid) otpCodeInput.focus();
     return;
   }
 

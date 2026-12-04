@@ -71,13 +71,30 @@ export async function runStorageLayer({ req, body, repo, secretKey, issuedCookie
         priorEmails: priorMatches.slice(0, 5).map((m) => m.raw_email),
       },
     });
+  } else if (allTokens.length === 0) {
+    checks.push({
+      id: 'storage_reuse',
+      title: 'Повторное использование токенов хранилищ',
+      status: 'unverified',
+      score: 0,
+      detail: 'Не проверено: нет сохранённых токенов хранилищ для сверки',
+      evidence: {
+        presentStores: {
+          cookie: false,
+          localStorage: false,
+          sessionStorage: false,
+          indexedDb: false,
+          cache: false,
+        },
+      },
+    });
   } else {
     checks.push({
       id: 'storage_reuse',
       title: 'Повторное использование токенов хранилищ',
       status: 'pass',
       score: 0,
-      detail: allTokens.length > 0 ? 'Токены клиентских хранилищ ранее не встречались' : 'Нет сохранённых токенов для сверки',
+      detail: 'Токены клиентских хранилищ ранее не встречались',
       evidence: {
         presentStores: {
           cookie: Boolean(cookieId),
@@ -117,6 +134,15 @@ export async function runStorageLayer({ req, body, repo, secretKey, issuedCookie
         restoredFromBackup: st.restoredFromBackup || null,
         cookieValid: parsedCookie.valid,
       },
+    });
+  } else if (clientTokens.length === 0 && !rawCookie) {
+    checks.push({
+      id: 'storage_desync',
+      title: 'Целостность и синхронизация хранилищ',
+      status: 'unverified',
+      score: 0,
+      detail: 'Не проверено: клиент не передал токены хранилищ для сверки синхронизации',
+      evidence: { uniqueClientTokenCount: 0 },
     });
   } else {
     checks.push({

@@ -5,6 +5,7 @@ import { generateClientId, signCookieToken, verifyCookieToken } from '../engine/
 import { checkDomainMx, normalizeEmail } from '../engine/layers/emailGraph.js';
 import { isDisposableDomain } from '../data/disposable-domains.js';
 import { analyzeEmailQuality } from '../engine/emailQuality.js';
+import { verifyEmailExternalApi } from '../engine/emailVerifyApi.js';
 import { issueEmailOtp, verifyAndConsumeEmailOtp } from '../engine/emailOtp.js';
 import { evaluateVoteAttempt } from '../engine/index.js';
 
@@ -117,6 +118,17 @@ export function createVoteRouter({
             ok: false,
             code: 'invalid_domain_mx',
             message: `Почтовый домен «${parsed.domain}» не существует или не принимает письма.`,
+          });
+        }
+      }
+
+      if (settings.emailApiProvider && settings.emailApiProvider !== 'none') {
+        const apiRes = await verifyEmailExternalApi(parsed.rawEmail, settings, { fetchFn });
+        if (apiRes.status === 'fail') {
+          return res.status(400).json({
+            ok: false,
+            code: 'undeliverable_email',
+            message: 'Указанный почтовый ящик не существует или не принимает письма. Введите реальный email.',
           });
         }
       }

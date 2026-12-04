@@ -53,10 +53,17 @@ function parsePrimaryLang(headerValue) {
   return first.split('-')[0];
 }
 
-function buildGeoEnvSignature(geoObj, primaryLang) {
+function buildGeoTzSignature(geoObj) {
   if (!geoObj || typeof geoObj !== 'object') return null;
   const tz = typeof geoObj.timezone === 'string' ? geoObj.timezone.trim() : '';
   const offset = typeof geoObj.timezoneOffset === 'number' && Number.isFinite(geoObj.timezoneOffset) ? geoObj.timezoneOffset : null;
+  if (!tz && offset === null) return null;
+  return `${tz}|${offset ?? ''}`;
+}
+
+function buildGeoEnvSignature(geoObj, primaryLang) {
+  const tzSig = buildGeoTzSignature(geoObj);
+  if (!tzSig) return null;
   const lang =
     primaryLang ||
     (Array.isArray(geoObj.languages) && geoObj.languages[0]
@@ -64,8 +71,7 @@ function buildGeoEnvSignature(geoObj, primaryLang) {
       : geoObj.language
         ? String(geoObj.language).toLowerCase().split('-')[0]
         : '');
-  if (!tz && offset === null) return null;
-  return `${tz}|${offset ?? ''}|${lang}`;
+  return `${tzSig}|${lang}`;
 }
 
 export async function runGeoEnvLayer({
@@ -293,65 +299,90 @@ export async function runGeoEnvLayer({
 
   // 5. Cross-account Geo + Environment + IP/Device linkage check
   const currentPrimaryLang = navLangs[0] || parsePrimaryLang(acceptLangHeader) || '';
+  const currentTzSig = buildGeoTzSignature(geo);
   const currentGeoSig = buildGeoEnvSignature(geo, currentPrimaryLang);
 
   if (settings.strictCrossChecks !== false && repo && typeof repo.findRecentVotesWithGeoByIpOrDevice === 'function') {
     const currentCanonical = parsedEmail?.canonicalEmail || String(body.email || '').trim().toLowerCase();
     const deviceHash = fingerprintContext?.deviceHash || null;
-    const priorCandidates = await repo.findRecentVotesWithGeoByIpOrDevice({ ip: httpIp, deviceHash });
 
-    const matchedByIpAndGeo = [];
-    const matchedByDeviceAndGeo = [];
-
-    for (const row of priorCandidates) {
-      if (!row.canonical_email || row.canonical_email.toLowerCase() === currentCanonical) continue;
-      let priorGeo = null;
-      try {
-        priorGeo = JSON.parse(row.telemetry_json || '{}')?.geoEnv || null;
-      } catch {
-        priorGeo = null;
-      }
-      const priorSig = buildGeoEnvSignature(priorGeo, null);
-      const geoMatches = Boolean(currentGeoSig && priorSig && currentGeoSig === priorSig);
-      if (!geoMatches) continue;
-
-      if (row.ip === httpIp) {
-        matchedByIpAndGeo.push(row.raw_email || row.canonical_email);
-      } else if (deviceHash && row.device_hash === deviceHash) {
-        matchedByDeviceAndGeo.push(row.raw_email || row.canonical_email);
-      }
-    }
-
-    const uniqIpGeo = [...new Set(matchedByIpAndGeo)];
-    const uniqDevGeo = [...new Set(matchedByDeviceAndGeo)];
-
-    if (uniqIpGeo.length > 0 || uniqDevGeo.length > 0) {
-      const pts = uniqIpGeo.length > 0 ? 35 : 30;
-      rawScore += pts;
-      const sampleEmails = [...new Set([...uniqIpGeo, ...uniqDevGeo])].slice(0, 3).join(', ');
-      const matchKind = uniqIpGeo.length > 0 ? `IP (${httpIp})` : 'устройство (deviceHash)';
+    if (!currentTzSig) {
       checks.push({
         id: 'geo_env_cross_account',
         title: 'Уникальность связки геолокации и окружения между почтами',
-        status: 'fail',
-        score: pts,
-        detail: `Повторная связка ${matchKind} + гео/окружение (${tz || '?'}, локаль ${currentPrimaryLang || '?'}) уже использовалась для другой почты (${sampleEmails})`,
-        evidence: {
-          httpIp,
-          geoSignature: currentGeoSig,
-          matchedEmailsByIp: uniqIpGeo.slice(0, 5),
-          matchedEmailsByDevice: uniqDevGeo.slice(0, 5),
-        },
+        status: 'unverified',
+        score: 0,
+        detail: 'Не проверено: клиент не передал часовой пояс/окружение для кросс-сверки',
+        evidence: { httpIp, geoSignature: null },
       });
     } else {
-      checks.push({
-        id: 'geo_env_cross_account',
-        title: 'Уникальность связки геолокации и окружения между почтами',
-        status: 'pass',
-        score: 0,
-        detail: `Уникальная связка IP/устройства и гео-окружения (${tz || 'n/a'}, ${currentPrimaryLang || 'n/a'})`,
-        evidence: { httpIp, geoSignature: currentGeoSig },
+      const priorCandidates = await repo.findRecentVotesWithGeoByIpOrDevice({
+        ip: httpIp,
+        deviceHash,
+        excludeCanonicalEmail: currentCanonical,
       });
+
+      const matchedByIpAndGeo = [];
+      const matchedByDeviceAndGeo = [];
+
+      for (const row of priorCandidates) {
+        if (!row.canonical_email || row.canonical_email.toLowerCase() === currentCanonical) continue;
+        let priorTelemetry = null;
+        try {
+          priorTelemetry = JSON.parse(row.telemetry_json || '{}');
+        } catch {
+          priorTelemetry = null;
+        }
+        const priorGeo = priorTelemetry?.geoEnv || null;
+        const priorLang = parsePrimaryLang(priorTelemetry?.acceptLanguage);
+        const priorTzSig = buildGeoTzSignature(priorGeo);
+        const priorSig = buildGeoEnvSignature(priorGeo, priorLang);
+        // Match on full (tz+offset+lang) OR same (tz+offset) on the exact same IP/device (prevents browser-language switch bypass)
+        const geoMatches = Boolean(
+          (currentGeoSig && priorSig && currentGeoSig === priorSig) ||
+            (currentTzSig && priorTzSig && currentTzSig === priorTzSig)
+        );
+        if (!geoMatches) continue;
+
+        if (row.ip === httpIp) {
+          matchedByIpAndGeo.push(row.raw_email || row.canonical_email);
+        } else if (deviceHash && row.device_hash === deviceHash) {
+          matchedByDeviceAndGeo.push(row.raw_email || row.canonical_email);
+        }
+      }
+
+      const uniqIpGeo = [...new Set(matchedByIpAndGeo)];
+      const uniqDevGeo = [...new Set(matchedByDeviceAndGeo)];
+
+      if (uniqIpGeo.length > 0 || uniqDevGeo.length > 0) {
+        const pts = uniqIpGeo.length > 0 ? 35 : 30;
+        rawScore += pts;
+        const sampleEmails = [...new Set([...uniqIpGeo, ...uniqDevGeo])].slice(0, 3).join(', ');
+        const matchKind = uniqIpGeo.length > 0 ? `IP (${httpIp})` : 'устройство (deviceHash)';
+        checks.push({
+          id: 'geo_env_cross_account',
+          title: 'Уникальность связки геолокации и окружения между почтами',
+          status: 'fail',
+          score: pts,
+          detail: `Повторная связка ${matchKind} + гео/окружение (${tz || '?'}, локаль ${currentPrimaryLang || '?'}) уже использовалась для другой почты (${sampleEmails})`,
+          evidence: {
+            httpIp,
+            geoSignature: currentGeoSig,
+            tzSignature: currentTzSig,
+            matchedEmailsByIp: uniqIpGeo.slice(0, 5),
+            matchedEmailsByDevice: uniqDevGeo.slice(0, 5),
+          },
+        });
+      } else {
+        checks.push({
+          id: 'geo_env_cross_account',
+          title: 'Уникальность связки геолокации и окружения между почтами',
+          status: 'pass',
+          score: 0,
+          detail: `Уникальная связка IP/устройства и гео-окружения (${tz || 'n/a'}, ${currentPrimaryLang || 'n/a'})`,
+          evidence: { httpIp, geoSignature: currentGeoSig, tzSignature: currentTzSig },
+        });
+      }
     }
   }
 

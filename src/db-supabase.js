@@ -244,32 +244,36 @@ export function createSupabaseRepo({ supabaseUrl, supabaseKey, client } = {}) {
       return data || [];
     },
 
-    async findVotesByIp(ip) {
+    async findVotesByIp(ip, excludeCanonicalEmail = null) {
       if (!ip) return [];
+      let query = supabase
+        .from('votes')
+        .select('id, raw_email, canonical_email, device_hash, verdict, created_at')
+        .eq('ip', ip);
+      if (excludeCanonicalEmail) {
+        query = query.neq('canonical_email', excludeCanonicalEmail.toLowerCase());
+      }
       const { data } = unwrap(
-        await supabase
-          .from('votes')
-          .select('id, raw_email, canonical_email, device_hash, verdict, created_at')
-          .eq('ip', ip)
-          .order('id', { ascending: false })
-          .limit(25),
+        await query.order('id', { ascending: false }).limit(25),
         'findVotesByIp'
       );
       return data || [];
     },
 
-    async findRecentVotesWithGeoByIpOrDevice({ ip, deviceHash }) {
+    async findRecentVotesWithGeoByIpOrDevice({ ip, deviceHash, excludeCanonicalEmail = null }) {
       const conds = [];
       if (ip) conds.push(`ip.eq.${quotePostgrest(ip)}`);
       if (deviceHash) conds.push(`device_hash.eq.${quotePostgrest(deviceHash)}`);
       if (conds.length === 0) return [];
+      let query = supabase
+        .from('votes')
+        .select('id, raw_email, canonical_email, ip, device_hash, telemetry_json, verdict, created_at')
+        .or(conds.join(','));
+      if (excludeCanonicalEmail) {
+        query = query.neq('canonical_email', excludeCanonicalEmail.toLowerCase());
+      }
       const { data } = unwrap(
-        await supabase
-          .from('votes')
-          .select('id, raw_email, canonical_email, ip, device_hash, telemetry_json, verdict, created_at')
-          .or(conds.join(','))
-          .order('id', { ascending: false })
-          .limit(30),
+        await query.order('id', { ascending: false }).limit(30),
         'findRecentVotesWithGeoByIpOrDevice'
       );
       return data || [];
@@ -369,12 +373,13 @@ export function createSupabaseRepo({ supabaseUrl, supabaseKey, client } = {}) {
         await supabase
           .from('email_otps')
           .select('id, raw_email, canonical_email, dev_code, created_at_ms, expires_at_ms, consumed_at_ms')
+          .not('dev_code', 'is', null)
           .gte('expires_at_ms', now - 60_000)
           .order('created_at_ms', { ascending: false })
           .limit(limit),
         'listRecentDevOtps'
       );
-      return (data || []).filter((r) => r.dev_code);
+      return data || [];
     },
 
     async pruneEmailOtps() {

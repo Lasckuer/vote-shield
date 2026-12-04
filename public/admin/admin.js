@@ -355,7 +355,8 @@ async function loadAttempts() {
                     ? '?'
                     : '–';
           const unvNote = lr.unverifiedChecks > 0 ? ` · ${lr.unverifiedChecks} не пров.` : '';
-          return `<span class="lm-pill lm-${lr.status}" title="${escapeHtml(lr.title)}: ${lr.weightedScore} балл.${unvNote}">${icon} ${escapeHtml(lr.shortTitle)}</span>`;
+          const unvPillTag = lr.status === 'passed' && lr.unverifiedChecks > 0 ? ` (${lr.unverifiedChecks}?)` : '';
+          return `<span class="lm-pill lm-${lr.status}" title="${escapeHtml(lr.title)}: ${lr.weightedScore} балл.${unvNote}">${icon} ${escapeHtml(lr.shortTitle)}${unvPillTag}</span>`;
         })
         .join('');
 
@@ -558,9 +559,19 @@ function ensureGraphInstance() {
         ${node.riskScore !== null && node.riskScore !== undefined ? `<p class="muted">Макс. риск: ${node.riskScore}</p>` : ''}
         <p class="muted" style="margin-top:0.5rem;">Связан с (${neighbors.length}):</p>
         <ul style="margin:0.35rem 0 0;padding-left:1.1rem;font-size:0.8rem;">
-          ${neighbors.map((c) => `<li>${escapeHtml(c.label)}</li>`).join('')}
+          ${neighbors
+            .map(
+              (c) =>
+                `<li><button type="button" class="btn btn-ghost btn-sm graph-neighbor-link" data-node-id="${escapeHtml(c.id)}" style="padding:0.12rem 0.35rem;font-size:0.78rem;text-align:left;">${escapeHtml(c.label)}</button></li>`
+            )
+            .join('')}
         </ul>
       `;
+      for (const linkBtn of inspectorDetails.querySelectorAll('.graph-neighbor-link')) {
+        linkBtn.addEventListener('click', () => {
+          obsidianGraph?.focusNode(linkBtn.dataset.nodeId);
+        });
+      }
     },
   });
   return obsidianGraph;
@@ -658,9 +669,18 @@ document.getElementById('smtp-test-btn')?.addEventListener('click', async () => 
   msgEl.style.color = '#cbd5e1';
   msgEl.textContent = 'Отправка тестового письма...';
   try {
+    const smtpConfig = {
+      smtpMode: document.getElementById('set-smtpMode')?.value || 'smtp',
+      smtpHost: document.getElementById('set-smtpHost')?.value || '',
+      smtpPort: Number(document.getElementById('set-smtpPort')?.value) || 587,
+      smtpSecure: Boolean(document.getElementById('set-smtpSecure')?.checked),
+      smtpUser: document.getElementById('set-smtpUser')?.value || '',
+      smtpPass: document.getElementById('set-smtpPass')?.value || '',
+      smtpFrom: document.getElementById('set-smtpFrom')?.value || '',
+    };
     const resp = await apiFetch('/api/admin/smtp/test', {
       method: 'POST',
-      body: JSON.stringify({ to }),
+      body: JSON.stringify({ to, smtpConfig }),
     });
     if (resp?.ok) {
       msgEl.style.color = '#4ade80';

@@ -233,10 +233,11 @@ export async function runNetworkLayer({
   // 2. Sliding-window rate limit (IP & Subnet) + Cross-account IP reuse check
   const windowMs = Math.max(10, Number(settings.rateLimitWindowSec || 60)) * 1000;
   const sinceMs = Date.now() - windowMs;
+  const currentCanonicalForIp = parsedEmail?.canonicalEmail || String(body.email || '').trim().toLowerCase();
   const [recentIpCount, recentSubnetCount, priorIpVotes] = await Promise.all([
     repo.countRecentVotesByIp(effectiveIp, sinceMs),
     repo.countRecentVotesBySubnet(effectiveSubnet, sinceMs),
-    settings.strictCrossChecks !== false ? repo.findVotesByIp(effectiveIp) : Promise.resolve([]),
+    settings.strictCrossChecks !== false ? repo.findVotesByIp(effectiveIp, currentCanonicalForIp) : Promise.resolve([]),
   ]);
 
   const ipLimitExceeded = recentIpCount >= Number(settings.rateLimitMaxPerIp || 3);

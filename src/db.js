@@ -275,14 +275,21 @@ export function createDbRepo(db) {
         .all(prefixPattern);
     },
 
-    async findVotesByIp(ip) {
+    async findVotesByIp(ip, excludeCanonicalEmail = null) {
       if (!ip) return [];
+      if (excludeCanonicalEmail) {
+        return db
+          .prepare(
+            'SELECT id, raw_email, canonical_email, device_hash, verdict, created_at FROM votes WHERE ip = ? AND LOWER(canonical_email) != LOWER(?) ORDER BY id DESC LIMIT 25'
+          )
+          .all(ip, excludeCanonicalEmail);
+      }
       return db
         .prepare('SELECT id, raw_email, canonical_email, device_hash, verdict, created_at FROM votes WHERE ip = ? ORDER BY id DESC LIMIT 25')
         .all(ip);
     },
 
-    async findRecentVotesWithGeoByIpOrDevice({ ip, deviceHash }) {
+    async findRecentVotesWithGeoByIpOrDevice({ ip, deviceHash, excludeCanonicalEmail = null }) {
       const conds = [];
       const params = [];
       if (ip) {
@@ -294,10 +301,15 @@ export function createDbRepo(db) {
         params.push(deviceHash);
       }
       if (conds.length === 0) return [];
+      let where = `(${conds.join(' OR ')})`;
+      if (excludeCanonicalEmail) {
+        where += ' AND LOWER(canonical_email) != LOWER(?)';
+        params.push(excludeCanonicalEmail);
+      }
       return db
         .prepare(
           `SELECT id, raw_email, canonical_email, ip, device_hash, telemetry_json, verdict, created_at
-           FROM votes WHERE ${conds.join(' OR ')} ORDER BY id DESC LIMIT 30`
+           FROM votes WHERE ${where} ORDER BY id DESC LIMIT 30`
         )
         .all(...params);
     },

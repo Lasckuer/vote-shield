@@ -142,6 +142,14 @@ function createMockSupabaseClient() {
         state.filters.push((r) => (r[col] ?? null) === val);
         return builder;
       },
+      not(col, op, val) {
+        if (op === 'is') {
+          state.filters.push((r) => (r[col] ?? null) !== val);
+        } else if (op === 'eq') {
+          state.filters.push((r) => r[col] !== val);
+        }
+        return builder;
+      },
       in(col, vals) {
         state.filters.push((r) => vals.includes(r[col]));
         return builder;
@@ -451,6 +459,23 @@ test('Supabase repository adapter works end-to-end with Express API, graph, sear
     assert.equal(await repo.incrementEmailOtpAttempts('otp_supa_1'), 1);
     assert.equal(await repo.consumeEmailOtp('otp_supa_1'), true);
     assert.equal(await repo.consumeEmailOtp('otp_supa_1'), false);
+
+    // Non-dev OTPs with null dev_code must NOT crowd out real dev_code rows in listRecentDevOtps
+    for (let i = 0; i < 12; i++) {
+      await repo.insertEmailOtp({
+        id: `otp_supa_smtp_${i}`,
+        canonicalEmail: `smtp${i}@example.com`,
+        rawEmail: `smtp${i}@example.com`,
+        codeHash: 'hash',
+        devCode: null,
+        ip: '198.18.42.99',
+        createdAtMs: Date.now() + 100 + i,
+        expiresAtMs: Date.now() + 60_000,
+      });
+    }
+    const devOtps = await repo.listRecentDevOtps(5);
+    assert.equal(devOtps.length, 1);
+    assert.equal(devOtps[0].dev_code, '654321');
 
     const afterReset = await (await fetch(`${srv.url}/api/admin/attempts`, { headers: { Cookie: adminCookie } })).json();
     assert.equal(afterReset.total, 0);

@@ -58,6 +58,7 @@ export function createObsidianGraph({
   let width = 900;
   let height = 540;
   let dpr = Math.min(window.devicePixelRatio || 1, 2);
+  let isSized = false;
   let hasInitialFit = false;
 
   function syncPauseButton() {
@@ -78,6 +79,7 @@ export function createObsidianGraph({
     width = nextW;
     height = nextH;
     dpr = nextDpr;
+    isSized = true;
     if (sizeChanged || canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
       canvas.width = Math.round(width * dpr);
       canvas.height = Math.round(height * dpr);
@@ -473,7 +475,7 @@ export function createObsidianGraph({
     const panX = width / 2 - cx * scale;
     const panY = height / 2 - cy * scale;
 
-    hasInitialFit = true;
+    if (isSized) hasInitialFit = true;
     if (animate && !reducedMotion) {
       camera.targetScale = scale;
       camera.targetPanX = panX;
@@ -630,6 +632,7 @@ export function createObsidianGraph({
     const hit = hitTest(pos.x, pos.y);
     if (hit) {
       hit.pinned = !hit.pinned;
+      if (selectedNodeId === hit.id) selectNode(hit);
       if (!hit.pinned && !paused) reheat(0.5);
       else requestDraw();
     } else {
@@ -664,7 +667,21 @@ export function createObsidianGraph({
   if (searchInput) {
     searchInput.addEventListener('input', () => {
       searchQuery = searchInput.value;
+      if (searchQuery.trim() && selectedNodeId) {
+        selectedNodeId = null;
+        if (onSelectNode) onSelectNode(null, []);
+      }
       requestDraw();
+    });
+    searchInput.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      const q = searchQuery.trim().toLowerCase();
+      if (!q) return;
+      const match = nodes.find((n) => n.label.toLowerCase().includes(q) || n.type.toLowerCase().includes(q));
+      if (match) {
+        e.preventDefault();
+        focusNode(match.id);
+      }
     });
   }
 
@@ -699,6 +716,9 @@ export function createObsidianGraph({
       if (sliders.centerForce) sliders.centerForce.value = String(Math.round(DEFAULT_PHYSICS.centerForce * 1000));
       if (sliders.centerForceVal) sliders.centerForceVal.textContent = DEFAULT_PHYSICS.centerForce.toFixed(3);
       for (const n of nodes) n.pinned = false;
+      if (selectedNodeId && nodeById.has(selectedNodeId)) {
+        selectNode(nodeById.get(selectedNodeId));
+      }
       paused = false;
       syncPauseButton();
       reheat(1.0);
@@ -750,11 +770,9 @@ export function createObsidianGraph({
       const existing = prevMap.get(raw.id);
       const r = nodeRadius(raw);
       if (existing) {
-        return {
-          ...existing,
-          ...raw,
-          r,
-        };
+        // Mutate in place so active draggedNode / hoveredNode references stay live across 4s auto-refresh
+        Object.assign(existing, raw, { r });
+        return existing;
       }
       // Deterministic spiral spawn so new nodes emerge smoothly around center
       const angle = idx * 2.3999632; // golden angle
@@ -771,6 +789,12 @@ export function createObsidianGraph({
     });
 
     const nextById = new Map(nextNodes.map((n) => [n.id, n]));
+    if (draggedNode) draggedNode = nextById.get(draggedNode.id) || null;
+    if (hoveredNode) hoveredNode = nextById.get(hoveredNode.id) || null;
+    if (selectedNodeId && !nextById.has(selectedNodeId)) {
+      selectedNodeId = null;
+      if (onSelectNode) onSelectNode(null, []);
+    }
     const nextAdj = new Map(nextNodes.map((n) => [n.id, new Set()]));
     const nextEdges = visibleEdgesRaw
       .map((e) => {
