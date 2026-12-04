@@ -79,6 +79,29 @@ function getCheckFromAttempt(item, layerId, checkId) {
   return layer?.checks?.find((c) => c.id === checkId) || null;
 }
 
+const PUBLIC_EMAIL_DOMAINS = new Set([
+  'gmail.com',
+  'googlemail.com',
+  'yandex.ru',
+  'ya.ru',
+  'yandex.com',
+  'mail.ru',
+  'bk.ru',
+  'list.ru',
+  'inbox.ru',
+  'internet.ru',
+  'rambler.ru',
+  'outlook.com',
+  'hotmail.com',
+  'live.com',
+  'yahoo.com',
+  'icloud.com',
+  'me.com',
+  'proton.me',
+  'protonmail.com',
+  'vk.com',
+]);
+
 function formatEmailChecksBrief(item) {
   const api = getCheckFromAttempt(item, 'email_graph', 'email_api');
   const qual = getCheckFromAttempt(item, 'email_graph', 'email_authenticity');
@@ -86,7 +109,7 @@ function formatEmailChecksBrief(item) {
   const tags = [];
   if (qual) tags.push(`Качество: ${qual.status}`);
   if (mx) tags.push(`DNS: ${mx.status}`);
-  if (api && api.provider !== 'none' && api.evidence?.provider !== 'none') {
+  if (api && api.evidence?.provider && api.evidence.provider !== 'none') {
     tags.push(`API: ${api.status}`);
   }
   return tags.length ? tags.join(' · ') : '—';
@@ -198,12 +221,17 @@ export function compareAttempts(a, b) {
     score += 8;
   }
 
-  // 7. Timing closeness
-  const deltaMs = Math.abs(Number(a.createdAtMs || 0) - Number(b.createdAtMs || 0));
-  const closeInTime = Number.isFinite(deltaMs) && deltaMs <= 5 * 60 * 1000;
+  // 7. Timing closeness (only when both timestamps are valid numbers)
+  const hasTimestamps =
+    a.createdAtMs != null &&
+    b.createdAtMs != null &&
+    Number.isFinite(Number(a.createdAtMs)) &&
+    Number.isFinite(Number(b.createdAtMs));
+  const deltaMs = hasTimestamps ? Math.abs(Number(a.createdAtMs) - Number(b.createdAtMs)) : Infinity;
+  const closeInTime = hasTimestamps && deltaMs <= 5 * 60 * 1000;
   if (closeInTime && (sameIp || sameSubnet || sameDevice || sharedTokens.length > 0)) {
     score += 6;
-    sharedSignals.push({ label: `Интервал ${formatTimeDelta(a.createdAtMs, b.createdAtMs)}`, tone: 'info' });
+    sharedSignals.push({ label: `Интервал ${formatTimeDelta(Number(a.createdAtMs), Number(b.createdAtMs))}`, tone: 'info' });
   }
 
   const matchScore = Math.min(100, score);
@@ -217,9 +245,10 @@ export function compareAttempts(a, b) {
     summary = 'Частичное совпадение — есть общие технические признаки';
   }
 
+  const sameRareDomain = sameDomain && !PUBLIC_EMAIL_DOMAINS.has(String(a.emailDomain || '').toLowerCase());
   const emailMatchStatus = sameCanonical
     ? 'same'
-    : samePattern || (localSim >= 0.7 && localA.length >= 4 && localB.length >= 4) || sameDomain
+    : samePattern || (localSim >= 0.7 && localA.length >= 4 && localB.length >= 4) || sameRareDomain
       ? 'partial'
       : 'diff';
 
@@ -266,8 +295,8 @@ export function compareAttempts(a, b) {
       label: 'Время попытки',
       valA: a.createdAt || '—',
       valB: b.createdAt || '—',
-      match: closeInTime ? 'partial' : 'diff',
-      note: `Разница: ${formatTimeDelta(a.createdAtMs, b.createdAtMs)}`,
+      match: !hasTimestamps ? 'neutral' : closeInTime ? 'partial' : 'diff',
+      note: hasTimestamps ? `Разница: ${formatTimeDelta(Number(a.createdAtMs), Number(b.createdAtMs))}` : 'Нет метки времени',
       isTimeRow: true,
     },
     {

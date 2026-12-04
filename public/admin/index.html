@@ -228,8 +228,8 @@
                       <input type="range" id="phys-link-dist" min="60" max="260" step="5" value="135">
                     </div>
                     <div class="physics-slider-row">
-                      <label for="phys-center-force">Гравитация к центру <span id="phys-center-force-val">0.012</span></label>
-                      <input type="range" id="phys-center-force" min="2" max="50" step="2" value="12">
+                      <label for="phys-center-force">Гравитация к центру <span id="phys-center-force-val">0.014</span></label>
+                      <input type="range" id="phys-center-force" min="2" max="50" step="2" value="14">
                     </div>
                     <button type="button" id="graph-reset-physics" class="btn btn-ghost btn-sm full-width">Сбросить физику и пины</button>
                   </div>
@@ -410,7 +410,8 @@
                 <label for="set-emailApiProvider">Провайдер Email-API</label>
                 <select id="set-emailApiProvider">
                   <option value="none">Отключено</option>
-                  <option value="abstract">AbstractAPI (Email Validation / Reputation)</option>
+                  <option value="abstract">AbstractAPI (авто: Validation / Reputation)</option>
+                  <option value="abstract_reputation">AbstractAPI (только Email Reputation)</option>
                   <option value="kickbox">Kickbox</option>
                   <option value="zerobounce">ZeroBounce</option>
                   <option value="custom">Свой JSON-эндпоинт (Custom URL)</option>

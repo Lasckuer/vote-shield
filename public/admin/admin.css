@@ -382,7 +382,7 @@ select:focus-visible {
 /* Panels & Charts */
 .analytics-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr));
   gap: 1.15rem;
   margin-bottom: 1.25rem;
 }
@@ -524,6 +524,13 @@ select:focus-visible {
   text-align: center;
 }
 
+.attempts-table tbody td.col-select {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background: var(--panel);
+}
+
 .compare-check {
   width: 16px;
   height: 16px;
@@ -577,7 +584,7 @@ select:focus-visible {
 
 .attempts-table tbody th {
   position: sticky;
-  inset-inline-start: 0;
+  inset-inline-start: 38px;
   z-index: 1;
   background: var(--panel);
   font-weight: 600;
@@ -718,11 +725,13 @@ select:focus-visible {
   .attempts-table tbody th {
     position: sticky;
     inset-block-start: 0;
+    inset-inline-start: auto;
     z-index: 2;
     background: #172036;
   }
 
   .attempts-table {
+    --label-1: "Сравнить";
     --label-3: "IP / Подсеть";
     --label-4: "Вердикт";
     --label-5: "Риск";
@@ -731,9 +740,11 @@ select:focus-visible {
     --label-8: "Действие";
   }
 
-  .attempts-table td.col-select {
+  .attempts-table tbody td.col-select {
+    position: static;
     width: auto;
     text-align: left;
+    background: transparent;
   }
 
   .attempts-table td::before {
@@ -743,12 +754,14 @@ select:focus-visible {
     margin-inline-end: 0.5rem;
   }
 
+  .attempts-table td.col-select::before { content: var(--label-1) ": "; }
   .attempts-table td:nth-child(3)::before { content: var(--label-3) ": "; }
   .attempts-table td:nth-child(4)::before { content: var(--label-4) ": "; }
   .attempts-table td:nth-child(5)::before { content: var(--label-5) ": "; }
   .attempts-table td:nth-child(6)::before { content: var(--label-6) ": "; }
   .attempts-table td:nth-child(7)::before { content: var(--label-7) ": "; }
   .attempts-table td:nth-child(8)::before { content: var(--label-8) ": "; }
+  .attempts-table td.empty-cell::before { content: none; }
 }
 
 /* Native Modal Dialogs (modern-web-guidance: dialog) */
@@ -1670,7 +1683,7 @@ dialog[open].confirm-dialog {
 /* Settings */
 .settings-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(400px, 100%), 1fr));
   gap: 1.25rem;
 }
 

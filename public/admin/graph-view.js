@@ -3,6 +3,7 @@ import {
   DEFAULT_PHYSICS,
   createEdgePhysicsProps,
   createNodePhysicsProps,
+  recenterHomeAnchors,
   scatterNodes,
   stepForcePhysics,
 } from './graph-physics.js';
@@ -339,7 +340,7 @@ export function createObsidianGraph({
       for (let i = 0; i < nodes.length; i++) {
         totalKinetic += Math.abs(nodes[i].vx) + Math.abs(nodes[i].vy);
       }
-      if (draggedNode || alpha > 0.035 || totalKinetic > 0.08) {
+      if (draggedNode || alpha > 0.004 || totalKinetic > 0.05) {
         needsMoreFrames = true;
       }
     }
@@ -696,7 +697,7 @@ export function createObsidianGraph({
     const prevMap = nodeById;
     const isFresh = prevMap.size === 0;
 
-    const nextNodes = visibleRaw.map((raw) => {
+    const nextNodes = visibleRaw.map((raw, idx) => {
       const existing = prevMap.get(raw.id);
       const r = nodeRadius(raw);
       if (existing) {
@@ -704,7 +705,7 @@ export function createObsidianGraph({
         Object.assign(existing, raw, { r });
         return existing;
       }
-      const physProps = createNodePhysicsProps(raw, visibleRaw.length);
+      const physProps = createNodePhysicsProps(raw, visibleRaw.length, 0, idx);
       return {
         ...raw,
         r,
@@ -712,6 +713,7 @@ export function createObsidianGraph({
         pinned: false,
       };
     });
+    recenterHomeAnchors(nextNodes);
 
     const nextById = new Map(nextNodes.map((n) => [n.id, n]));
     if (draggedNode) draggedNode = nextById.get(draggedNode.id) || null;

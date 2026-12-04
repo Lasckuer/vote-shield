@@ -1,18 +1,28 @@
-// Optional external Email Verification API adapter (AbstractAPI Validation/Reputation, Kickbox, ZeroBounce, or custom JSON endpoint).
+// Optional external Email Verification API adapter (AbstractAPI Validation/Reputation, Kickbox, ZeroBounce US/EU, or custom JSON endpoint).
 import crypto from 'node:crypto';
 
 const apiCache = new Map();
+const providerEndpointHints = new Map(); // `${provider}:${keyHash}` -> 'abstract_reputation' | 'zerobounce_eu'
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_TIMEOUT_MS = 8000;
 
 export function clearEmailApiCache() {
   apiCache.clear();
+  providerEndpointHints.clear();
+}
+
+function hashKey(apiKey) {
+  return apiKey ? crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 12) : 'nokey';
 }
 
 function maskSecret(text, secret) {
   let out = String(text || '');
   if (secret && secret.length >= 4) {
     out = out.split(secret).join('***');
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret) {
+      out = out.split(encoded).join('***');
+    }
   }
   return out.replace(/\s+/g, ' ').trim().slice(0, 180);
 }
@@ -49,10 +59,15 @@ function extractApiErrorMessage(data, text, apiKey) {
 }
 
 function makeCacheKey(provider, customUrl, apiKey, email) {
-  const keyHash = apiKey
-    ? crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 12)
-    : 'nokey';
-  return `${provider}:${customUrl}:${keyHash}:${email.toLowerCase()}`;
+  return `${provider}:${customUrl}:${hashKey(apiKey)}:${email.toLowerCase()}`;
+}
+
+function isLikelyZeroBounceRegionOrKeyError(httpStatus, payload) {
+  if ([401, 403].includes(Number(httpStatus))) return true;
+  const errStr = String(payload?.data?.error || '').toLowerCase();
+  if (!errStr) return false;
+  if (errStr.includes('credit') || errStr.includes('invalid email')) return false;
+  return errStr.includes('invalid') || errStr.includes('api key') || errStr.includes('region') || errStr.includes('unauthorized');
 }
 
 export async function verifyEmailExternalApi(
@@ -94,6 +109,8 @@ export async function verifyEmailExternalApi(
     };
   }
 
+  const keyHash = hashKey(apiKey);
+  const hintKey = `${provider}:${keyHash}`;
   const cacheKey = makeCacheKey(provider, customUrl, apiKey, email);
   if (!bypassCache && fetchFn === globalThis.fetch) {
     const cached = apiCache.get(cacheKey);
@@ -110,18 +127,26 @@ export async function verifyEmailExternalApi(
     let url = '';
     const headers = { Accept: 'application/json' };
     let endpointVariant = provider;
+    const savedHint = fetchFn === globalThis.fetch ? providerEndpointHints.get(hintKey) : null;
 
     if (provider === 'abstract') {
-      url = `https://emailvalidation.abstractapi.com/v1/?api_key=${encodeURIComponent(apiKey)}&email=${encodeURIComponent(email)}`;
-      endpointVariant = 'abstract_validation';
+      if (savedHint === 'abstract_reputation') {
+        url = `https://emailreputation.abstractapi.com/v1/?api_key=${encodeURIComponent(apiKey)}&email=${encodeURIComponent(email)}`;
+        endpointVariant = 'abstract_reputation';
+      } else {
+        url = `https://emailvalidation.abstractapi.com/v1/?api_key=${encodeURIComponent(apiKey)}&email=${encodeURIComponent(email)}`;
+        endpointVariant = 'abstract_validation';
+      }
     } else if (provider === 'abstract_reputation') {
       url = `https://emailreputation.abstractapi.com/v1/?api_key=${encodeURIComponent(apiKey)}&email=${encodeURIComponent(email)}`;
       endpointVariant = 'abstract_reputation';
     } else if (provider === 'kickbox') {
       url = `https://api.kickbox.com/v2/verify?email=${encodeURIComponent(email)}&apikey=${encodeURIComponent(apiKey)}`;
     } else if (provider === 'zerobounce') {
+      const zbHost = savedHint === 'zerobounce_eu' ? 'api-eu.zerobounce.net' : 'api.zerobounce.net';
       // ZeroBounce v2 requires the ip_address parameter key to be present (even when empty)
-      url = `https://api.zerobounce.net/v2/validate?api_key=${encodeURIComponent(apiKey)}&email=${encodeURIComponent(email)}&ip_address=`;
+      url = `https://${zbHost}/v2/validate?api_key=${encodeURIComponent(apiKey)}&email=${encodeURIComponent(email)}&ip_address=`;
+      endpointVariant = savedHint === 'zerobounce_eu' ? 'zerobounce_eu' : 'zerobounce';
     } else if (provider === 'custom') {
       const hasEmailToken = customUrl.includes('{email}');
       const hasKeyToken = customUrl.includes('{api_key}');
@@ -146,29 +171,56 @@ export async function verifyEmailExternalApi(
     }
 
     let res = await fetchFn(url, { headers, signal: controller.signal });
+    let payload = await readResponsePayload(res).catch(() => ({ data: null, text: '' }));
 
-    // AbstractAPI issues separate keys for Email Validation vs newer Email Reputation API:
-    // if Email Validation rejects the key (401/403/404), automatically retry against Email Reputation API.
+    // AbstractAPI issues separate keys for legacy Email Validation vs newer Email Reputation API:
+    // if primary endpoint rejects the key (401/403/404), automatically retry the alternate endpoint.
     if (provider === 'abstract' && !res.ok && [401, 403, 404].includes(Number(res.status))) {
-      const repUrl = `https://emailreputation.abstractapi.com/v1/?api_key=${encodeURIComponent(apiKey)}&email=${encodeURIComponent(email)}`;
-      const repRes = await fetchFn(repUrl, { headers, signal: controller.signal });
-      if (repRes.ok) {
-        res = repRes;
-        endpointVariant = 'abstract_reputation';
+      const origStatus = Number(res.status);
+      const origErrMsg = extractApiErrorMessage(payload.data, payload.text, apiKey);
+      const altVariant = endpointVariant === 'abstract_reputation' ? 'abstract_validation' : 'abstract_reputation';
+      const altHost = altVariant === 'abstract_reputation' ? 'emailreputation.abstractapi.com' : 'emailvalidation.abstractapi.com';
+      const altUrl = `https://${altHost}/v1/?api_key=${encodeURIComponent(apiKey)}&email=${encodeURIComponent(email)}`;
+      const altRes = await fetchFn(altUrl, { headers, signal: controller.signal });
+      const altPayload = await readResponsePayload(altRes).catch(() => ({ data: null, text: '' }));
+      if (altRes.ok) {
+        res = altRes;
+        payload = altPayload;
+        endpointVariant = altVariant;
+        if (fetchFn === globalThis.fetch) providerEndpointHints.set(hintKey, altVariant);
       } else {
-        const errPayload = await readResponsePayload(repRes).catch(() => ({ data: null, text: '' }));
-        const errMsg = extractApiErrorMessage(errPayload.data, errPayload.text, apiKey);
+        // Preserve original 403/422/429 quota/permission error instead of masking it with alternate endpoint's 401
+        const altStatus = Number(altRes.status);
+        const altErrMsg = extractApiErrorMessage(altPayload.data, altPayload.text, apiKey);
+        const keepOrig = origStatus === 403 && altStatus === 401 && origErrMsg;
+        const chosenStatus = keepOrig ? origStatus : altStatus;
+        const chosenErr = keepOrig ? origErrMsg : altErrMsg || origErrMsg;
         return {
           status: 'unverified',
           score: 0,
           provider,
-          detail: `Внешний Email-API (abstract) вернул HTTP ${repRes.status}${errMsg ? `: ${errMsg}` : ''}`,
-          evidence: { provider, httpStatus: repRes.status, error: errMsg || undefined },
+          detail: `Внешний Email-API (abstract) вернул HTTP ${chosenStatus}${chosenErr ? `: ${chosenErr}` : ''}`,
+          evidence: { provider, httpStatus: chosenStatus, error: chosenErr || undefined },
         };
       }
     }
 
-    const payload = await readResponsePayload(res).catch(() => ({ data: null, text: '' }));
+    // ZeroBounce EU data-residency accounts require api-eu.zerobounce.net instead of api.zerobounce.net
+    if (
+      provider === 'zerobounce' &&
+      endpointVariant !== 'zerobounce_eu' &&
+      isLikelyZeroBounceRegionOrKeyError(res.status, payload)
+    ) {
+      const euUrl = `https://api-eu.zerobounce.net/v2/validate?api_key=${encodeURIComponent(apiKey)}&email=${encodeURIComponent(email)}&ip_address=`;
+      const euRes = await fetchFn(euUrl, { headers, signal: controller.signal });
+      const euPayload = await readResponsePayload(euRes).catch(() => ({ data: null, text: '' }));
+      if (euRes.ok && !euPayload.data?.error) {
+        res = euRes;
+        payload = euPayload;
+        endpointVariant = 'zerobounce_eu';
+        if (fetchFn === globalThis.fetch) providerEndpointHints.set(hintKey, 'zerobounce_eu');
+      }
+    }
 
     if (!res.ok) {
       const errMsg = extractApiErrorMessage(payload.data, payload.text, apiKey);
@@ -269,7 +321,7 @@ function interpretProviderResponse(provider, data, { rawText = '', apiKey = '', 
       const formatValid = ed.is_format_valid;
       const mxValid = ed.is_mx_valid;
 
-      if (isDisp || st === 'undeliverable' || smtpValid === false || formatValid === false || mxValid === false) {
+      if (isDisp || st === 'undeliverable' || formatValid === false || mxValid === false) {
         verdict = 'undeliverable';
         reason = isDisp
           ? 'одноразовый email'
@@ -280,22 +332,32 @@ function interpretProviderResponse(provider, data, { rawText = '', apiKey = '', 
       } else if (st === 'deliverable') {
         verdict = 'deliverable';
         reason = `подтверждён${eq.score !== undefined ? ` (score=${eq.score})` : ''}`;
+      } else if (!st && smtpValid === false) {
+        verdict = 'undeliverable';
+        reason = ed.status_detail || 'почтовый ящик не существует / недоступен';
+      } else if (st === 'unknown') {
+        reason = ed.status_detail || 'unknown';
       }
     } else {
       const deliv = String(data.deliverability || '').toUpperCase();
       const isDisp = data.is_disposable_email?.value === true;
+      const isCatchall = data.is_catchall_email?.value === true;
       const smtpValid = data.is_smtp_valid?.value;
       const formatValid = data.is_valid_format?.value;
       const mxValid = data.is_mx_found?.value ?? data.is_mx_valid?.value;
-      if (isDisp || deliv === 'UNDELIVERABLE' || smtpValid === false || formatValid === false || mxValid === false) {
+
+      if (isDisp || deliv === 'UNDELIVERABLE' || formatValid === false || mxValid === false) {
         verdict = 'undeliverable';
         reason = isDisp ? 'одноразовый email' : 'почтовый ящик не существует / недоступен';
-      } else if (deliv === 'RISKY' || data.is_catchall_email?.value === true) {
+      } else if (deliv === 'RISKY' || isCatchall) {
         verdict = 'risky';
         reason = 'catch-all / рискованный домен';
       } else if (deliv === 'DELIVERABLE') {
         verdict = 'deliverable';
         reason = `подтверждён (quality=${data.quality_score ?? 'n/a'})`;
+      } else if (!deliv && smtpValid === false) {
+        verdict = 'undeliverable';
+        reason = 'почтовый ящик не существует / недоступен';
       }
     }
   } else if (provider === 'kickbox') {
@@ -321,6 +383,8 @@ function interpretProviderResponse(provider, data, { rawText = '', apiKey = '', 
     } else if (st === 'valid') {
       verdict = 'deliverable';
       reason = 'ящик подтверждён ZeroBounce';
+    } else if (st === 'unknown' && data.sub_status) {
+      reason = `unknown (${data.sub_status})`;
     }
   } else if (provider === 'custom') {
     const root = data.data && typeof data.data === 'object' ? data.data : data;
@@ -389,11 +453,12 @@ function interpretProviderResponse(provider, data, { rawText = '', apiKey = '', 
       evidence: { provider, endpointVariant, verdict, reason },
     };
   }
+  const unknownLabel = reason || data.email_deliverability?.status || data.status || data.deliverability || data.result || 'unknown';
   return {
     status: 'unverified',
     score: 0,
     provider,
-    detail: `Внешний Email-API (${provider}): неопределённый результат (${data.status || data.deliverability || data.result || 'unknown'})`,
-    evidence: { provider, endpointVariant, verdict: 'unknown' },
+    detail: `Внешний Email-API (${provider}): неопределённый результат (${unknownLabel})`,
+    evidence: { provider, endpointVariant, verdict: 'unknown', reason: unknownLabel },
   };
 }

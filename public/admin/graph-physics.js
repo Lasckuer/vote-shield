@@ -4,7 +4,7 @@ export const DEFAULT_PHYSICS = {
   repulsion: 3400,
   linkForce: 0.032,
   linkDistance: 135,
-  centerForce: 0.012,
+  centerForce: 0.014,
 };
 
 export function hashString(str) {
@@ -26,36 +26,62 @@ export function seededUnit(seed) {
 }
 
 const RELATION_LENGTH_FACTORS = {
-  uses_ip: 1.14,
-  uses_device: 0.84,
-  uses_storage: 1.32,
-  uses_cookie: 0.94,
-  uses_pattern: 1.5,
+  uses_ip: 1.18,
+  uses_device: 0.78,
+  uses_storage: 1.38,
+  uses_cookie: 0.92,
+  uses_pattern: 1.52,
 };
 
-export function createNodePhysicsProps(raw, totalCount = 10, seedSalt = 0) {
-  const seed = (hashString(raw.id) ^ Math.imul(seedSalt + 1, 2654435761)) >>> 0;
-  const angle = seededUnit(seed ^ 0x165667b1) * Math.PI * 2;
-  const radSpread = 155 + Math.sqrt(Math.max(1, totalCount)) * 46;
-  const radius = 48 + Math.sqrt(0.14 + seededUnit(seed ^ 0xd3a2646c) * 0.86) * radSpread;
+const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
+
+export function createNodePhysicsProps(raw, totalCount = 10, seedSalt = 0, index = null) {
+  const seed = (hashString(raw.id) ^ Math.imul((seedSalt >>> 0) + 1, 2654435761)) >>> 0;
+  const idx = index !== null ? index : (seed % Math.max(1, totalCount));
+  const angleJitter = (seededUnit(seed ^ 0x165667b1) - 0.5) * 0.95;
+  const angle = idx * GOLDEN_ANGLE + (seedSalt % 1000) * 0.017 + angleJitter;
+  const radSpread = 145 + Math.sqrt(Math.max(1, totalCount)) * 46;
+  const radius = 56 + Math.sqrt((idx + 0.5) / Math.max(1, totalCount) * 0.65 + seededUnit(seed ^ 0xd3a2646c) * 0.35) * radSpread;
+
+  const homeAngleJitter = (seededUnit(seed ^ 0xc2b2ae35) - 0.5) * 0.85;
+  const homeAngle = idx * GOLDEN_ANGLE + (seedSalt % 997) * 0.029 + homeAngleJitter;
+  const homeSpread = 125 + Math.sqrt(Math.max(1, totalCount)) * 38;
+  const homeRadius = (0.42 + Math.sqrt(((idx + 0.5) / Math.max(1, totalCount)) * 0.6 + seededUnit(seed ^ 0x27d4eb2f) * 0.4) * 0.58) * homeSpread;
 
   return {
-    x: Math.cos(angle) * radius * 1.18,
-    y: Math.sin(angle) * radius * 0.92,
+    x: Math.cos(angle) * radius * 1.12,
+    y: Math.sin(angle) * radius * 0.94,
     vx: 0,
     vy: 0,
-    mass: 0.85 + seededUnit(seed ^ 0x85ebca6b) * 0.45,
-    chargeScale: 0.78 + seededUnit(seed ^ 0x9e3779b9) * 0.56,
-    driftAngle: seededUnit(seed ^ 0xc2b2ae35) * Math.PI * 2,
-    driftStrength: 0.35 + seededUnit(seed ^ 0x27d4eb2f) * 0.65,
+    homeX: Math.cos(homeAngle) * homeRadius * 1.12,
+    homeY: Math.sin(homeAngle) * homeRadius * 0.92,
+    mass: 0.82 + seededUnit(seed ^ 0x85ebca6b) * 0.48,
+    chargeScale: 0.76 + seededUnit(seed ^ 0x9e3779b9) * 0.58,
+    driftAngle: homeAngle,
   };
+}
+
+export function recenterHomeAnchors(nodes) {
+  if (!nodes || nodes.length === 0) return;
+  let sumX = 0;
+  let sumY = 0;
+  for (let i = 0; i < nodes.length; i++) {
+    sumX += nodes[i].homeX || 0;
+    sumY += nodes[i].homeY || 0;
+  }
+  const meanX = sumX / nodes.length;
+  const meanY = sumY / nodes.length;
+  for (let i = 0; i < nodes.length; i++) {
+    nodes[i].homeX = (nodes[i].homeX || 0) - meanX;
+    nodes[i].homeY = (nodes[i].homeY || 0) - meanY;
+  }
 }
 
 export function createEdgePhysicsProps(edge) {
   const baseByRel = RELATION_LENGTH_FACTORS[edge.relation] || 1.0;
   const pairSeed = hashString(`${edge.source}|${edge.target}`);
-  const jitter = 0.78 + seededUnit(pairSeed ^ 0x517cc1b7) * 0.48;
-  const stiffnessFactor = 0.72 + seededUnit(pairSeed ^ 0x2f6e2b1) * 0.56;
+  const jitter = 0.68 + seededUnit(pairSeed ^ 0x517cc1b7) * 0.68;
+  const stiffnessFactor = 0.65 + seededUnit(pairSeed ^ 0x2f6e2b1) * 0.65;
   return {
     lengthFactor: baseByRel * jitter,
     stiffnessFactor,
@@ -64,16 +90,25 @@ export function createEdgePhysicsProps(edge) {
 
 export function scatterNodes(nodes, salt = Date.now()) {
   const count = nodes.length;
+  const order = Array.from({ length: count }, (_, i) => i);
+  // Deterministic Fisher-Yates shuffle seeded by salt so every Shuffle produces a fresh organic topology
+  for (let i = count - 1; i > 0; i--) {
+    const j = Math.floor(seededUnit(((salt >>> 0) ^ Math.imul(i + 1, 2654435761)) >>> 0) * (i + 1));
+    [order[i], order[j]] = [order[j], order[i]];
+  }
   for (let i = 0; i < count; i++) {
     const n = nodes[i];
     if (n.pinned) continue;
-    const props = createNodePhysicsProps(n, count, (salt + i * 31) >>> 0);
+    const props = createNodePhysicsProps(n, count, (salt + i * 31) >>> 0, order[i]);
     n.x = props.x;
     n.y = props.y;
     n.vx = 0;
     n.vy = 0;
+    n.homeX = props.homeX;
+    n.homeY = props.homeY;
     n.driftAngle = props.driftAngle;
   }
+  recenterHomeAnchors(nodes);
 }
 
 export function stepForcePhysics(nodes, edges, physics, { alpha = 1, draggedNode = null, steps = 1 } = {}) {
@@ -83,7 +118,7 @@ export function stepForcePhysics(nodes, edges, physics, { alpha = 1, draggedNode
 
   for (let s = 0; s < steps; s++) {
     const rep = physics.repulsion;
-    const repFloor = Math.max(0.22, curAlpha);
+    const energy = draggedNode ? Math.max(curAlpha, 0.55) : curAlpha;
 
     // 1. Pairwise degree-weighted repulsion + elliptical label-clearance collision
     for (let i = 0; i < count; i++) {
@@ -102,19 +137,19 @@ export function stepForcePhysics(nodes, edges, physics, { alpha = 1, draggedNode
           distSq = dx * dx + dy * dy || 1;
         }
         const dist = Math.sqrt(distSq);
-        if (dist > 780) continue;
+        if (dist > 820) continue;
 
         const bDegBoost = 1 + Math.sqrt(Math.max(1, b.degree || 1)) * 0.22;
         const bCharge = b.chargeScale || 1;
         const effRep = rep * aCharge * bCharge * Math.sqrt(aDegBoost * bDegBoost);
-        let force = (effRep / (distSq + 260)) * repFloor;
+        let force = (effRep / (distSq + 260)) * energy;
 
-        // Soft elliptical collision force so nodes & horizontal labels never stack tightly in a line
+        // Soft elliptical collision force so nodes & horizontal labels never stack tightly
         const minRx = (a.r || 8) + (b.r || 8) + 46;
-        const minRy = (a.r || 8) + (b.r || 8) + 30;
+        const minRy = (a.r || 8) + (b.r || 8) + 32;
         const normDist = Math.hypot(dx / minRx, dy / minRy);
         if (normDist < 1) {
-          force += (1 - normDist) * 2.5 * Math.max(0.35, curAlpha);
+          force += (1 - normDist) * 2.6 * Math.max(0.25, energy);
         }
 
         const fx = (dx / dist) * force;
@@ -132,10 +167,10 @@ export function stepForcePhysics(nodes, edges, physics, { alpha = 1, draggedNode
       }
     }
 
-    // 2. Degree-normalized Hooke's law springs with per-edge organic rest lengths (d3-force / Obsidian style)
+    // 2. Degree-normalized Hooke's law springs with organic rest lengths (d3-force / Obsidian style)
     const kLink = physics.linkForce;
     const idealDist = physics.linkDistance;
-    const linkFloor = draggedNode ? 1.1 : Math.max(0.35, curAlpha);
+    const linkEnergy = draggedNode ? Math.max(curAlpha, 0.85) : energy;
 
     for (let i = 0; i < edges.length; i++) {
       const e = edges[i];
@@ -147,11 +182,11 @@ export function stepForcePhysics(nodes, edges, physics, { alpha = 1, draggedNode
       const dist = Math.hypot(dx, dy) || 0.001;
 
       const minDeg = Math.max(1, Math.min(a.degree || 1, b.degree || 1));
-      const degNorm = 1 / Math.pow(minDeg, 0.72);
+      const degNorm = 1 / Math.pow(minDeg, 0.85);
       const targetDist = idealDist * (e.lengthFactor || 1);
-      const weightBoost = 1 + Math.min(0.8, ((e.weight || 1) - 1) * 0.2);
+      const weightBoost = 1 + Math.min(0.7, ((e.weight || 1) - 1) * 0.18);
       const displacement = dist - targetDist;
-      const force = displacement * kLink * degNorm * (e.stiffnessFactor || 1) * weightBoost * linkFloor;
+      const force = displacement * kLink * degNorm * (e.stiffnessFactor || 1) * weightBoost * linkEnergy;
 
       const fx = (dx / dist) * force;
       const fy = (dy / dist) * force;
@@ -167,10 +202,9 @@ export function stepForcePhysics(nodes, edges, physics, { alpha = 1, draggedNode
       }
     }
 
-    // 3. Gentle center gravity + subtle symmetry-breaking organic drift + damped integration
+    // 3. Per-node organic centering around zero-mean home anchors (prevents bipartite 1D collapse) + damped integration
     const cForce = physics.centerForce;
-    const centerFloor = Math.max(0.25, curAlpha);
-    const damping = 0.83;
+    const damping = 0.82;
     const maxSpeed = 26;
 
     for (let i = 0; i < count; i++) {
@@ -180,15 +214,11 @@ export function stepForcePhysics(nodes, edges, physics, { alpha = 1, draggedNode
         n.vy = 0;
         continue;
       }
-      n.vx += -n.x * cForce * centerFloor;
-      n.vy += -n.y * cForce * centerFloor;
-
-      // Tiny per-node organic nudge during warm simulation prevents symmetrical bipartite collapse
-      if (curAlpha > 0.1) {
-        const nudge = 0.18 * curAlpha * (n.driftStrength || 0.5);
-        n.vx += Math.cos(n.driftAngle || 0) * nudge;
-        n.vy += Math.sin(n.driftAngle || 0) * nudge;
-      }
+      const hx = n.homeX || 0;
+      const hy = n.homeY || 0;
+      // Blend toward personal organic pocket + global origin so clusters stay centered without collapsing into a line
+      n.vx += ((hx - n.x) * 0.85 - n.x * 0.15) * cForce * energy;
+      n.vy += ((hy - n.y) * 0.85 - n.y * 0.15) * cForce * energy;
 
       n.vx *= damping;
       n.vy *= damping;
@@ -202,7 +232,7 @@ export function stepForcePhysics(nodes, edges, physics, { alpha = 1, draggedNode
     }
 
     if (!draggedNode) {
-      curAlpha = Math.max(0.02, curAlpha * 0.992);
+      curAlpha = Math.max(0.002, curAlpha * 0.988);
     } else {
       curAlpha = Math.max(curAlpha, 0.55);
     }

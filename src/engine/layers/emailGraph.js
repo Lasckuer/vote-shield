@@ -352,9 +352,13 @@ export async function runEmailGraphLayer({
     });
   }
 
-  // 3. MX / DNS + SPF / DMARC verification
-  if (settings.enableDnsMxCheck) {
-    const mx = await checkDomainMx(parsed.domain, { dnsResolver, checkAuthTxt: true });
+  // 3. MX / DNS + SPF / DMARC and 3c. Optional external Email Verification API (in parallel to keep Vercel latency low)
+  const [mx, apiCheck] = await Promise.all([
+    settings.enableDnsMxCheck ? checkDomainMx(parsed.domain, { dnsResolver, checkAuthTxt: true }) : Promise.resolve(null),
+    verifyEmailExternalApi(parsed.rawEmail, settings, { fetchFn }),
+  ]);
+
+  if (settings.enableDnsMxCheck && mx) {
     if (mx.status === 'null_mx') {
       const pts = 55;
       rawScore += pts;
@@ -475,8 +479,7 @@ export async function runEmailGraphLayer({
     });
   }
 
-  // 3c. Optional external Email Verification API
-  const apiCheck = await verifyEmailExternalApi(parsed.rawEmail, settings, { fetchFn });
+  // 3c. Optional external Email Verification API (already awaited in parallel with DNS above)
   if (apiCheck.score > 0) rawScore += apiCheck.score;
   checks.push({
     id: 'email_api',

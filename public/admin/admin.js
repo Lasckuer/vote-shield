@@ -51,8 +51,10 @@ let activeTab = 'attempts';
 let pollTimer = null;
 let pendingDeleteVote = null; // { id, rawEmail, closeDetailAfter }
 let cachedAttempts = [];
-let selectedCompareIds = []; // max 2 attempt IDs selected in table
+let selectedCompareIds = []; // max 2 attempt IDs selected in table (persists across table filter/search)
+const selectedCompareMeta = new Map(); // id -> rawEmail
 let compareFilterMode = 'all'; // 'all' | 'same' | 'diff'
+let savedEmailApiSnapshot = { provider: 'none', customUrl: '' };
 
 // --- Dialog progressive fallback for closedby="any" (modern-web-guidance: dialog) ---
 if (!('closedBy' in HTMLDialogElement.prototype)) {
@@ -87,6 +89,8 @@ async function handleResetDecision(action) {
   if (action === 'confirm') {
     try {
       await apiFetch('/api/admin/reset', { method: 'DELETE' });
+      selectedCompareIds = [];
+      selectedCompareMeta.clear();
       const inspector = document.getElementById('graph-node-inspector');
       if (inspector) inspector.hidden = true;
       await refreshAll();
@@ -114,8 +118,10 @@ async function handleDeleteVoteDecision(action) {
   if (action === 'confirm') {
     try {
       const resp = await apiFetch(`/api/admin/attempts/${target.id}`, { method: 'DELETE' });
-      if (resp?.ok && attemptDialog.open) {
-        attemptDialog.close();
+      if (resp?.ok) {
+        selectedCompareIds = selectedCompareIds.filter((x) => x !== target.id);
+        selectedCompareMeta.delete(target.id);
+        if (attemptDialog.open) attemptDialog.close();
       }
       const inspector = document.getElementById('graph-node-inspector');
       if (inspector) inspector.hidden = true;
@@ -447,7 +453,8 @@ function syncCompareSelectionBar() {
   compareSelectionBar.hidden = false;
   const chips = selectedCompareIds.map((id) => {
     const found = cachedAttempts.find((a) => a.id === id);
-    const label = found ? `#${found.id} ${found.rawEmail}` : `#${id}`;
+    const email = found?.rawEmail || selectedCompareMeta.get(id) || '';
+    const label = email ? `#${id} ${email}` : `#${id}`;
     return `<span class="compare-chip">${escapeHtml(label)}</span>`;
   });
   const hint =
@@ -462,13 +469,18 @@ function syncCompareSelectionBar() {
 function toggleCompareSelection(id, checked) {
   const numId = Number(id);
   if (checked) {
+    const found = cachedAttempts.find((a) => a.id === numId);
+    if (found?.rawEmail) selectedCompareMeta.set(numId, found.rawEmail);
     selectedCompareIds = selectedCompareIds.filter((x) => x !== numId);
     selectedCompareIds.push(numId);
     if (selectedCompareIds.length > 2) {
+      const dropped = selectedCompareIds.slice(0, -2);
+      for (const d of dropped) selectedCompareMeta.delete(d);
       selectedCompareIds = selectedCompareIds.slice(-2);
     }
   } else {
     selectedCompareIds = selectedCompareIds.filter((x) => x !== numId);
+    selectedCompareMeta.delete(numId);
   }
   for (const cb of attemptsTbody.querySelectorAll('.compare-check')) {
     const rowId = Number(cb.dataset.id);
@@ -508,7 +520,11 @@ async function loadAttempts() {
   });
   const data = await apiFetch(`/api/admin/attempts?${params.toString()}`);
   cachedAttempts = Array.isArray(data.items) ? data.items : [];
-  selectedCompareIds = selectedCompareIds.filter((id) => cachedAttempts.some((a) => a.id === id));
+  for (const item of cachedAttempts) {
+    if (selectedCompareIds.includes(item.id)) {
+      selectedCompareMeta.set(item.id, item.rawEmail);
+    }
+  }
   syncCompareSelectionBar();
 
   if (!data.items.length) {
@@ -788,6 +804,10 @@ async function openAttemptDetail(id, { alreadyOpen = false } = {}) {
   const noteInput = document.getElementById('detail-review-note');
   const toggleNoteBtn = document.getElementById('detail-toggle-note-btn');
   const reviewMsg = document.getElementById('detail-review-msg');
+  let noteDirty = false;
+  noteInput?.addEventListener('input', () => {
+    noteDirty = true;
+  });
 
   toggleNoteBtn?.addEventListener('click', () => {
     if (!noteWrap) return;
@@ -806,6 +826,7 @@ async function openAttemptDetail(id, { alreadyOpen = false } = {}) {
     toggleAllBtn.setAttribute('aria-expanded', String(allOpen));
     toggleAllBtn.textContent = allOpen ? 'Свернуть все' : 'Раскрыть все';
   };
+  syncToggleAllLabel();
   toggleAllBtn?.addEventListener('click', () => {
     if (!accordionEl) return;
     const expand = toggleAllBtn.getAttribute('aria-expanded') !== 'true';
@@ -829,7 +850,7 @@ async function openAttemptDetail(id, { alreadyOpen = false } = {}) {
       reviewMsg.textContent = 'Сохранение...';
     }
     try {
-      const noteVal = noteWrap && !noteWrap.hidden ? noteInput?.value || '' : undefined;
+      const noteVal = noteDirty || (noteWrap && !noteWrap.hidden) ? noteInput?.value || '' : undefined;
       const resp = await submitManualReview(item.id, decision, noteVal, { reopenDetail: true });
       if (!resp?.ok && reviewMsg) {
         reviewMsg.style.color = '#fca5a5';
@@ -916,11 +937,22 @@ function renderCompareDialogContent() {
       )
       .join('');
 
+  const layerStatusesA = (a.layerResults || []).map((l) => `${l.id}:${l.status}`).join('|');
+  const layerStatusesB = (b.layerResults || []).map((l) => `${l.id}:${l.status}`).join('|');
+  const layerMatrixMatch =
+    !layerStatusesA && !layerStatusesB ? 'neutral' : layerStatusesA === layerStatusesB ? 'same' : 'diff';
+  const showLayerMatrixRow =
+    compareFilterMode === 'all' ||
+    (compareFilterMode === 'same' && layerMatrixMatch === 'same') ||
+    (compareFilterMode === 'diff' && layerMatrixMatch === 'diff');
+
   const filteredRows = cmp.rows.filter((row) => {
     if (compareFilterMode === 'same') return row.match === 'same' || row.match === 'partial';
     if (compareFilterMode === 'diff') return row.match === 'diff';
     return true;
   });
+
+  const shownCount = filteredRows.length + (showLayerMatrixRow ? 1 : 0);
 
   const matchTagHtml = (m) => {
     if (m === 'same') return '<span class="compare-match-tag same">Совпадает</span>';
@@ -953,6 +985,24 @@ function renderCompareDialogContent() {
     })
     .join('');
 
+  const layerMatrixRowHtml = showLayerMatrixRow
+    ? `
+          <tr class="match-${layerMatrixMatch}">
+            <th scope="row">
+              <span class="compare-param-label">Матрица 6 защит${matchTagHtml(layerMatrixMatch)}</span>
+              <span class="compare-param-note">${layerMatrixMatch === 'same' ? 'Одинаковые статусы слоёв' : 'Слои различаются'}</span>
+            </th>
+            <td><div class="layer-matrix">${renderLayerMatrixHtml(a.layerResults)}</div></td>
+            <td><div class="layer-matrix">${renderLayerMatrixHtml(b.layerResults)}</div></td>
+          </tr>
+      `
+    : '';
+
+  const emptyFilterRowHtml =
+    shownCount === 0
+      ? `<tr><td colspan="3" class="empty-cell">${compareFilterMode === 'same' ? 'Совпадающих параметров не найдено.' : 'Различающихся параметров не найдено.'}</td></tr>`
+      : '';
+
   const signalsHtml = cmp.sharedSignals.length
     ? cmp.sharedSignals.map((s) => `<span class="signal-pill ${s.tone}">${escapeHtml(s.label)}</span>`).join('')
     : '<span class="muted" style="font-size:0.8rem;">Общих технических идентификаторов не найдено</span>';
@@ -984,7 +1034,7 @@ function renderCompareDialogContent() {
         <button type="button" class="btn btn-secondary btn-sm compare-filter-btn ${compareFilterMode === 'same' ? 'active' : ''}" data-mode="same">Только совпадения</button>
         <button type="button" class="btn btn-secondary btn-sm compare-filter-btn ${compareFilterMode === 'diff' ? 'active' : ''}" data-mode="diff">Только различия</button>
       </div>
-      <span class="muted" style="font-size:0.78rem;">Показано строк: ${filteredRows.length + 1}</span>
+      <span class="muted" style="font-size:0.78rem;">Показано строк: ${shownCount}</span>
     </div>
 
     <div class="compare-table-wrap">
@@ -998,14 +1048,8 @@ function renderCompareDialogContent() {
         </thead>
         <tbody>
           ${rowsHtml}
-          <tr>
-            <th scope="row">
-              <span class="compare-param-label">Матрица 6 защит</span>
-              <span class="compare-param-note">Сравнение слоёв</span>
-            </th>
-            <td><div class="layer-matrix">${renderLayerMatrixHtml(a.layerResults)}</div></td>
-            <td><div class="layer-matrix">${renderLayerMatrixHtml(b.layerResults)}</div></td>
-          </tr>
+          ${layerMatrixRowHtml}
+          ${emptyFilterRowHtml}
         </tbody>
       </table>
     </div>
@@ -1084,6 +1128,7 @@ openCompareBtn?.addEventListener('click', () => openCompareDialog());
 compareSelectedBtn?.addEventListener('click', () => openCompareDialog());
 compareClearBtn?.addEventListener('click', () => {
   selectedCompareIds = [];
+  selectedCompareMeta.clear();
   for (const cb of attemptsTbody.querySelectorAll('.compare-check')) {
     cb.checked = false;
     cb.closest('tr')?.classList.remove('is-compare-selected');
@@ -1125,11 +1170,21 @@ function ensureGraphInstance() {
         return;
       }
       inspector.hidden = false;
+      const emailQuickActions =
+        node.type === 'email'
+          ? `
+            <div style="display:flex;gap:0.4rem;flex-wrap:wrap;margin:0.55rem 0 0.25rem;">
+              <button type="button" class="btn btn-secondary btn-sm" id="graph-node-inspect-btn">Разбор</button>
+              <button type="button" class="btn btn-outline btn-sm" id="graph-node-compare-btn">⇄ Сравнить</button>
+            </div>
+          `
+          : '';
       inspectorDetails.innerHTML = `
         <p><strong>${escapeHtml(node.label)}</strong></p>
         <p class="muted">Тип: ${escapeHtml(node.type)} · Степень: ${node.degree}${node.pinned ? ' · Закреплён' : ''}</p>
         ${node.verdict ? `<p>Вердикт: <span class="badge badge-${node.verdict}">${VERDICT_LABELS[node.verdict] || node.verdict}</span></p>` : ''}
         ${node.riskScore !== null && node.riskScore !== undefined ? `<p class="muted">Макс. риск: ${node.riskScore}</p>` : ''}
+        ${emailQuickActions}
         <p class="muted" style="margin-top:0.5rem;">Связан с (${neighbors.length}):</p>
         <ul style="margin:0.35rem 0 0;padding-left:1.1rem;font-size:0.8rem;">
           ${neighbors
@@ -1140,6 +1195,29 @@ function ensureGraphInstance() {
             .join('')}
         </ul>
       `;
+      if (node.type === 'email') {
+        const resolveAttemptForEmail = async () => {
+          const lower = String(node.label || '').toLowerCase();
+          let match = cachedAttempts.find(
+            (a) => a.canonicalEmail?.toLowerCase() === lower || a.rawEmail?.toLowerCase() === lower
+          );
+          if (!match) {
+            const res = await apiFetch(`/api/admin/attempts?search=${encodeURIComponent(node.label)}&limit=10`);
+            match = (res?.items || []).find(
+              (a) => a.canonicalEmail?.toLowerCase() === lower || a.rawEmail?.toLowerCase() === lower
+            ) || res?.items?.[0];
+          }
+          return match || null;
+        };
+        document.getElementById('graph-node-inspect-btn')?.addEventListener('click', async () => {
+          const found = await resolveAttemptForEmail();
+          if (found?.id) openAttemptDetail(found.id);
+        });
+        document.getElementById('graph-node-compare-btn')?.addEventListener('click', async () => {
+          const found = await resolveAttemptForEmail();
+          if (found?.id) openCompareDialog(found.id, null);
+        });
+      }
       for (const linkBtn of inspectorDetails.querySelectorAll('.graph-neighbor-link')) {
         linkBtn.addEventListener('click', () => {
           obsidianGraph?.focusNode(linkBtn.dataset.nodeId);
@@ -1293,18 +1371,23 @@ document.getElementById('email-api-test-btn')?.addEventListener('click', async (
       method: 'POST',
       body: JSON.stringify({ email, emailApiConfig }),
     });
+    const hasUnsavedDraft =
+      emailApiConfig.emailApiProvider !== savedEmailApiSnapshot.provider ||
+      Boolean(emailApiConfig.emailApiKey.trim()) ||
+      emailApiConfig.emailApiCustomUrl.trim() !== savedEmailApiSnapshot.customUrl;
+    const unsavedHint = hasUnsavedDraft && resp?.ok ? ' · Не забудьте нажать «Сохранить настройки»' : '';
     if (resp?.error) {
       msgEl.style.color = '#fca5a5';
       msgEl.textContent = resp.error;
     } else if (resp?.status === 'pass') {
       msgEl.style.color = '#4ade80';
-      msgEl.textContent = `✓ ${resp.detail} (${resp.durationMs} мс)`;
+      msgEl.textContent = `✓ ${resp.detail} (${resp.durationMs} мс)${unsavedHint}`;
     } else if (resp?.status === 'warn') {
       msgEl.style.color = '#fcd34d';
-      msgEl.textContent = `⚠ ${resp.detail} (${resp.durationMs} мс)`;
+      msgEl.textContent = `⚠ ${resp.detail} (${resp.durationMs} мс)${unsavedHint}`;
     } else if (resp?.status === 'fail') {
       msgEl.style.color = '#f87171';
-      msgEl.textContent = `✕ ${resp.detail} (${resp.durationMs} мс)`;
+      msgEl.textContent = `✕ ${resp.detail} (${resp.durationMs} мс)${unsavedHint}`;
     } else {
       msgEl.style.color = '#fca5a5';
       msgEl.textContent = `❓ ${resp?.detail || 'Не удалось проверить Email-API'}${resp?.durationMs ? ` (${resp.durationMs} мс)` : ''}`;
@@ -1353,6 +1436,10 @@ async function loadSettings() {
   document.getElementById('set-emailApiProvider').value = s.emailApiProvider || 'none';
   document.getElementById('set-emailApiKey').value = '';
   document.getElementById('set-emailApiCustomUrl').value = s.emailApiCustomUrl || '';
+  savedEmailApiSnapshot = {
+    provider: s.emailApiProvider || 'none',
+    customUrl: (s.emailApiCustomUrl || '').trim(),
+  };
   const emailApiHint = document.getElementById('email-api-key-hint');
   if (emailApiHint) {
     emailApiHint.textContent = s.emailApiKeyConfigured
@@ -1451,6 +1538,10 @@ settingsForm.addEventListener('submit', async (e) => {
       document.getElementById('set-flagThreshold').value = resp.settings.flagThreshold;
       document.getElementById('set-smtpPass').value = '';
       document.getElementById('set-emailApiKey').value = '';
+      savedEmailApiSnapshot = {
+        provider: resp.settings.emailApiProvider || 'none',
+        customUrl: (resp.settings.emailApiCustomUrl || '').trim(),
+      };
       const smtpHint = document.getElementById('smtp-pass-hint');
       if (smtpHint) {
         smtpHint.textContent = resp.settings.smtpPassConfigured
