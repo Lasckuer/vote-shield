@@ -54,14 +54,22 @@ function finalizeLayerResult(result, layerSettings) {
   };
 }
 
-export async function evaluateVoteAttempt({ req, body, repo, settings, secretKey, dnsResolver }) {
+export async function evaluateVoteAttempt({
+  req,
+  body,
+  repo,
+  settings,
+  secretKey,
+  dnsResolver,
+  issuedCookieId = null,
+}) {
   const layerCfg = settings.layers || {};
 
   // Execute all 6 layers (preserving inter-layer context for geoEnv & emailGraph)
   const networkRaw = await runNetworkLayer({ req, body, repo, settings, secretKey });
   const fingerprintRaw = runFingerprintLayer({ body, req, repo });
-  const storageRaw = runStorageLayer({ req, body, repo, secretKey });
-  const geoEnvRaw = runGeoEnvLayer({ req, body, networkContext: networkRaw.context });
+  const storageRaw = runStorageLayer({ req, body, repo, secretKey, issuedCookieId });
+  const geoEnvRaw = runGeoEnvLayer({ req, body, networkContext: networkRaw.context, settings });
   const behaviorRaw = runBehaviorLayer({ body });
   const emailGraphRaw = await runEmailGraphLayer({
     body,
@@ -110,8 +118,10 @@ export async function evaluateVoteAttempt({ req, body, repo, settings, secretKey
 
   let blockingReason = null;
   if (primaryLayer) {
-    const topFailedCheck =
-      primaryLayer.checks.find((c) => c.status === 'fail') || primaryLayer.checks.find((c) => c.status === 'warn');
+    const sortedIssues = [...primaryLayer.checks]
+      .filter((c) => c.status === 'fail' || c.status === 'warn')
+      .sort((a, b) => (b.status === 'fail' ? 1 : 0) - (a.status === 'fail' ? 1 : 0) || b.score - a.score);
+    const topFailedCheck = sortedIssues[0] || null;
     blockingReason = topFailedCheck
       ? `[${primaryLayer.title}] ${topFailedCheck.title}: ${topFailedCheck.detail}`
       : `[${primaryLayer.title}] Риск-скор ${primaryLayer.weightedScore}`;

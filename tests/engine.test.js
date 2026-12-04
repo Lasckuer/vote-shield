@@ -359,7 +359,14 @@ test('Layer 6 (Email & Graph): normalizes aliases, catches disposable/NXDOMAIN, 
   // Normalization unit checks
   assert.equal(normalizeEmail('J.o.h.n+bot1@googlemail.com').canonicalEmail, 'john@gmail.com');
   assert.equal(normalizeEmail('ivan+promo@ya.ru').canonicalEmail, 'ivan@yandex.ru');
+  assert.equal(normalizeEmail('ivan@yandex.com').canonicalEmail, 'ivan@yandex.ru');
   assert.equal(normalizeEmail('not-an-email').valid, false);
+  // Reject empty canonical local parts and RFC-invalid dot placement
+  assert.equal(normalizeEmail('+foo@gmail.com').valid, false);
+  assert.equal(normalizeEmail('...@gmail.com').valid, false);
+  assert.equal(normalizeEmail('.leading@example.com').valid, false);
+  assert.equal(normalizeEmail('trailing.@example.com').valid, false);
+  assert.equal(normalizeEmail('double..dot@example.com').valid, false);
 
   const repo = initDatabase(':memory:');
   try {
@@ -371,20 +378,31 @@ test('Layer 6 (Email & Graph): normalizes aliases, catches disposable/NXDOMAIN, 
     assert.equal(getCheck(rDisp, 'email_graph', 'disposable_email').status, 'fail');
     assert.equal(rDisp.verdict, 'silent_blocked');
 
-    // 2. Non-existent DNS domain fails MX check; DNS timeout degrades gracefully
+    // 2. Non-existent DNS domain fails MX check; empty MX falls back to A record; DNS timeout degrades gracefully
     const badMxSub = makeCleanSubmission(repo, { ip: '198.18.6.2', email: 'nobody@nonexistent-domain-xyz.test' });
     const rBadMx = await evaluateVoteAttempt({ ...badMxSub, repo, settings, secretKey: SECRET, dnsResolver: mockDnsNotFound });
     assert.equal(getCheck(rBadMx, 'email_graph', 'dns_mx').status, 'fail');
+
+    const emptyMxFallbackResolver = {
+      resolveMx: async () => [],
+      resolve4: async () => ['93.184.216.34'],
+    };
+    const emptyMxSub = makeCleanSubmission(repo, { ip: '198.18.6.4', email: 'afallback@example.net' });
+    const rEmptyMx = await evaluateVoteAttempt({ ...emptyMxSub, repo, settings, secretKey: SECRET, dnsResolver: emptyMxFallbackResolver });
+    assert.equal(getCheck(rEmptyMx, 'email_graph', 'dns_mx').status, 'pass');
+    assert.equal(rEmptyMx.riskScore, 0);
 
     const timeoutSub = makeCleanSubmission(repo, { ip: '198.18.6.3', email: 'validuser@example.org' });
     const rTimeout = await evaluateVoteAttempt({ ...timeoutSub, repo, settings, secretKey: SECRET, dnsResolver: mockDnsTimeout });
     assert.equal(getCheck(rTimeout, 'email_graph', 'dns_mx').status, 'pass');
     assert.equal(rTimeout.verdict, 'accepted');
 
-    // 3. Gmail alias duplicate bypass
+    // 3. Ordinary Gmail dot (ivan.petrov@gmail.com) gets 0 risk on first vote, while alias duplicate bypass is caught
     const g1 = makeCleanSubmission(repo, { ip: '198.18.6.10', email: 'ivan.petrov@gmail.com' });
     const rG1 = await evaluateVoteAttempt({ ...g1, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
     assert.equal(rG1.verdict, 'accepted');
+    assert.equal(rG1.riskScore, 0);
+    assert.equal(rG1.passedLayers, 6);
 
     const g2 = makeCleanSubmission(repo, { ip: '198.18.6.11', email: 'i.v.a.npetrov+vote2@googlemail.com' });
     const rG2 = await evaluateVoteAttempt({ ...g2, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
@@ -413,6 +431,46 @@ test('Layer 6 (Email & Graph): normalizes aliases, catches disposable/NXDOMAIN, 
     assert.equal(graphChk.status, 'fail');
     assert.ok(graphChk.evidence.linkedEmails.includes('ring_a@example.com'));
     assert.ok(graphChk.evidence.linkedEmails.includes('ring_b@example.com'));
+  } finally {
+    repo.close();
+  }
+});
+
+test('Regression: trustProxyHeaders=false blocks geo header spoofing, non-string PoW nonce does not throw, mid-session PoW difficulty increase still accepts issued challenge, and omitted submitTrusted fails', async () => {
+  const repo = initDatabase(':memory:');
+  try {
+    const settingsNoProxy = repo.saveSettings({ powDifficulty: 2, trustProxyHeaders: false });
+
+    // 1. Spoofed CF-IPCountry ignored when trustProxyHeaders=false
+    const geoSub = makeCleanSubmission(repo, {
+      ip: '198.18.8.1',
+      headers: { 'cf-ipcountry': 'US', 'x-geo-timezone': 'America/New_York' },
+    });
+    const rGeo = await evaluateVoteAttempt({ ...geoSub, repo, settings: settingsNoProxy, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(getCheck(rGeo, 'geo_env', 'geo_tz_match').status, 'pass');
+    assert.equal(rGeo.riskScore, 0);
+
+    // 2. Non-string PoW nonce/sig handled without throwing TypeError
+    const badNonceSub = makeCleanSubmission(repo, {
+      ip: '198.18.8.2',
+      challenge: { nonce: 12345, sig: ['bad'], solution: '0' },
+    });
+    const rBadNonce = await evaluateVoteAttempt({ ...badNonceSub, repo, settings: settingsNoProxy, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(getCheck(rBadNonce, 'network', 'pow_challenge').status, 'fail');
+
+    // 3. Challenge issued at difficulty 2 still passes if admin raises powDifficulty to 4 before submission
+    const midSub = makeCleanSubmission(repo, { ip: '198.18.8.3' });
+    const harderSettings = repo.saveSettings({ powDifficulty: 4 });
+    const rMid = await evaluateVoteAttempt({ ...midSub, repo, settings: harderSettings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(getCheck(rMid, 'network', 'pow_challenge').status, 'pass');
+
+    // 4. Omitted submitTrusted fails event_trust check
+    const untrustedSub = makeCleanSubmission(repo, {
+      ip: '198.18.8.4',
+      behavior: { dwellTimeMs: 4000, mouseMoves: 20, keystrokes: 10 },
+    });
+    const rUntrusted = await evaluateVoteAttempt({ ...untrustedSub, repo, settings: settingsNoProxy, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(getCheck(rUntrusted, 'behavior', 'event_trust').status, 'fail');
   } finally {
     repo.close();
   }

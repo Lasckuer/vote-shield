@@ -5,71 +5,68 @@ import { analyzeGraphCluster, extractGraphEntities } from '../graph.js';
 const EMAIL_REGEX = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
 
 const DOT_INSENSITIVE_DOMAINS = new Set(['gmail.com', 'googlemail.com']);
-const PLUS_ALIAS_DOMAINS = new Set([
-  'gmail.com',
-  'googlemail.com',
-  'outlook.com',
-  'hotmail.com',
-  'live.com',
-  'msn.com',
-  'proton.me',
-  'protonmail.com',
-  'icloud.com',
-  'me.com',
-  'mac.com',
-  'fastmail.com',
-  'yandex.ru',
-  'yandex.com',
-  'ya.ru',
-]);
 
 const DOMAIN_ALIASES = {
   'googlemail.com': 'gmail.com',
   'ya.ru': 'yandex.ru',
+  'yandex.com': 'yandex.ru',
   'yandex.ua': 'yandex.ru',
   'yandex.by': 'yandex.ru',
   'yandex.kz': 'yandex.ru',
+  'narod.ru': 'yandex.ru',
   'live.ru': 'outlook.com',
   'hotmail.ru': 'outlook.com',
 };
+
+const SUSPICIOUS_ALIAS_DOMAINS = new Set(['googlemail.com']);
 
 // In-memory DNS MX lookup cache (TTL 10 min)
 const mxCache = new Map();
 
 export function normalizeEmail(rawEmail) {
   const trimmed = String(rawEmail || '').trim();
-  const valid = EMAIL_REGEX.test(trimmed) && trimmed.length <= 254;
-  if (!valid) {
-    return {
-      valid: false,
-      rawEmail: trimmed,
-      canonicalEmail: trimmed.toLowerCase(),
-      domain: '',
-      canonicalDomain: '',
-      localPart: '',
-      hadAliasTrick: false,
-      aliasTrickDetails: [],
-      prefixPattern: null,
-      suspiciousLocalPattern: false,
-    };
+  const invalidResult = {
+    valid: false,
+    rawEmail: trimmed,
+    canonicalEmail: trimmed.toLowerCase(),
+    domain: '',
+    canonicalDomain: '',
+    localPart: '',
+    hadAliasTrick: false,
+    aliasTrickDetails: [],
+    prefixPattern: null,
+    suspiciousLocalPattern: false,
+  };
+
+  if (!EMAIL_REGEX.test(trimmed) || trimmed.length > 254) {
+    return invalidResult;
   }
 
   const lower = trimmed.toLowerCase();
   const atIdx = lower.lastIndexOf('@');
   const rawLocal = lower.slice(0, atIdx);
   const rawDomain = lower.slice(atIdx + 1);
+
+  // RFC 5321/5322 unquoted local-part constraints: max 64 chars, no leading/trailing/consecutive dots
+  if (!rawLocal || rawLocal.length > 64 || rawLocal.startsWith('.') || rawLocal.endsWith('.') || rawLocal.includes('..')) {
+    return invalidResult;
+  }
+
   const canonicalDomain = DOMAIN_ALIASES[rawDomain] || rawDomain;
 
   let canonicalLocal = rawLocal;
   const aliasTrickDetails = [];
 
-  if (canonicalDomain !== rawDomain) {
+  if (canonicalDomain !== rawDomain && SUSPICIOUS_ALIAS_DOMAINS.has(rawDomain)) {
     aliasTrickDetails.push(`домен-алиас ${rawDomain} -> ${canonicalDomain}`);
   }
 
-  // Strip +subaddress (universal or provider-known; also catch + on any domain for anti-fraud canonicalization)
-  if (canonicalLocal.includes('+') && (PLUS_ALIAS_DOMAINS.has(rawDomain) || PLUS_ALIAS_DOMAINS.has(canonicalDomain) || canonicalLocal.indexOf('+') > 0)) {
+  // Strip +subaddress (require at least 1 char before '+'; leading '+' like "+foo@gmail.com" is invalid)
+  if (canonicalLocal.includes('+')) {
     const plusIdx = canonicalLocal.indexOf('+');
+    if (plusIdx === 0) {
+      return invalidResult;
+    }
     const tag = canonicalLocal.slice(plusIdx);
     canonicalLocal = canonicalLocal.slice(0, plusIdx);
     aliasTrickDetails.push(`удалён plus-алиас "${tag}"`);
@@ -84,10 +81,17 @@ export function normalizeEmail(rawEmail) {
     }
   }
 
-  // Gmail ignores dots in local part
+  // Gmail ignores dots in local part; canonicalize always, flag as suspicious alias trick only if excessive obfuscation (>= 3 dots)
   if (DOT_INSENSITIVE_DOMAINS.has(rawDomain) && canonicalLocal.includes('.')) {
+    const dotCount = (canonicalLocal.match(/\./g) || []).length;
     canonicalLocal = canonicalLocal.replace(/\./g, '');
-    aliasTrickDetails.push('удалены точки в локальной части Gmail');
+    if (dotCount >= 3) {
+      aliasTrickDetails.push(`избыточные точки (${dotCount}) в локальной части Gmail`);
+    }
+  }
+
+  if (!canonicalLocal) {
+    return invalidResult;
   }
 
   const canonicalEmail = `${canonicalLocal}@${canonicalDomain}`;
@@ -120,10 +124,13 @@ export function normalizeEmail(rawEmail) {
 }
 
 async function checkDomainMx(domain, { dnsResolver } = {}) {
+  const useCache = !dnsResolver;
   const now = Date.now();
-  const cached = mxCache.get(domain);
-  if (cached && cached.expiresAt > now) {
-    return cached.result;
+  if (useCache) {
+    const cached = mxCache.get(domain);
+    if (cached && cached.expiresAt > now) {
+      return cached.result;
+    }
   }
 
   const resolveMx = dnsResolver?.resolveMx || ((d) => dns.resolveMx(d));
@@ -135,6 +142,22 @@ async function checkDomainMx(domain, { dnsResolver } = {}) {
       new Promise((_, reject) => setTimeout(() => reject(Object.assign(new Error('DNS_TIMEOUT'), { code: 'ETIMEOUT' })), ms)),
     ]);
 
+  const tryAFallback = async (fallbackCode) => {
+    try {
+      const aRecs = await withTimeout(resolve4(domain), 1000);
+      if (Array.isArray(aRecs) && aRecs.length > 0) {
+        return { status: 'a_fallback', records: aRecs.slice(0, 2) };
+      }
+      return { status: 'no_domain', code: fallbackCode };
+    } catch (errA) {
+      const codeA = errA?.code || fallbackCode;
+      if (codeA === 'ENODATA' || codeA === 'ENOTFOUND' || codeA === 'NXDOMAIN' || codeA === 'NO_MX') {
+        return { status: 'no_domain', code: codeA };
+      }
+      return { status: 'dns_unavailable', code: codeA };
+    }
+  };
+
   let result;
   try {
     const records = await withTimeout(resolveMx(domain));
@@ -142,34 +165,23 @@ async function checkDomainMx(domain, { dnsResolver } = {}) {
       const sorted = [...records].sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
       result = { status: 'valid_mx', records: sorted.slice(0, 3).map((r) => r.exchange) };
     } else {
-      result = { status: 'no_mx', records: [] };
+      result = await tryAFallback('NO_MX');
     }
   } catch (err) {
     const code = err?.code || '';
     if (code === 'ENODATA' || code === 'ENOTFOUND' || code === 'NXDOMAIN') {
       // RFC 5321 fallback: check A record if no MX record
-      try {
-        const aRecs = await withTimeout(resolve4(domain), 1000);
-        if (Array.isArray(aRecs) && aRecs.length > 0) {
-          result = { status: 'a_fallback', records: aRecs.slice(0, 2) };
-        } else {
-          result = { status: 'no_domain', code };
-        }
-      } catch (errA) {
-        const codeA = errA?.code || code;
-        if (codeA === 'ENODATA' || codeA === 'ENOTFOUND' || codeA === 'NXDOMAIN') {
-          result = { status: 'no_domain', code: codeA };
-        } else {
-          result = { status: 'dns_unavailable', code: codeA };
-        }
-      }
+      result = await tryAFallback(code);
     } else {
       result = { status: 'dns_unavailable', code };
     }
   }
 
-  if (mxCache.size > 2000) mxCache.clear();
-  mxCache.set(domain, { result, expiresAt: now + 10 * 60 * 1000 });
+  // Do not cache transient DNS outages
+  if (useCache && result.status !== 'dns_unavailable') {
+    if (mxCache.size > 2000) mxCache.clear();
+    mxCache.set(domain, { result, expiresAt: now + 10 * 60 * 1000 });
+  }
   return result;
 }
 

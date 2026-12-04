@@ -24,11 +24,11 @@ export function generateClientId() {
   return crypto.randomBytes(12).toString('hex');
 }
 
-export function runStorageLayer({ req, body, repo, secretKey }) {
+export function runStorageLayer({ req, body, repo, secretKey, issuedCookieId = null }) {
   const checks = [];
   let rawScore = 0;
 
-  const st = body.storage || {};
+  const st = body.storage && typeof body.storage === 'object' ? body.storage : {};
   const rawCookie = req.cookies?.vs_cid || '';
   const parsedCookie = verifyCookieToken(rawCookie, secretKey);
 
@@ -178,7 +178,7 @@ export function runStorageLayer({ req, body, repo, secretKey }) {
     checks,
     context: {
       storageToken: primaryStorageToken,
-      cookieToken: cookieId,
+      cookieToken: cookieId || issuedCookieId || null,
       allTokens,
     },
   };

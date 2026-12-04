@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { startServer } from '../src/server.js';
 import { solvePowSync } from '../src/engine/challenge.js';
 import { getExpectedJsOffsetMinutes } from '../src/engine/layers/geoEnv.js';
@@ -250,8 +254,94 @@ test('Full E2E flow: public voting, silent_block vs hard_block, admin auth, insp
     const afterReset = await fetch(`${srv.url}/api/admin/attempts`, { headers: { Cookie: adminCookie } });
     const afterResetData = await afterReset.json();
     assert.equal(afterResetData.total, 0);
+
+    // 10. Regression checks: CSP header, invalid limit/offset NaN handling, non-string nonce fuzz, direct POST cookie persistence, login rate-limiting
+    assert.ok(homeRes.headers.get('content-security-policy')?.includes("script-src 'self'"));
+
+    const nanQueryRes = await fetch(`${srv.url}/api/admin/attempts?limit=abc&offset=xyz`, {
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(nanQueryRes.status, 200);
+
+    const fuzzNonceRes = await fetch(`${srv.url}/api/vote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'fuzz@example.com', challenge: { nonce: 12345, sig: 'abc', solution: '0' } }),
+    });
+    assert.notEqual(fuzzNonceRes.status, 500);
+
+    // Direct POST without prior cookie persists issued vs_cid cookie so replay is caught on attempt 2
+    srv.repo.saveSettings({ blockMode: 'silent_block' });
+    const directVote1 = await fetch(`${srv.url}/api/vote`, {
+      method: 'POST',
+      headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/json', 'X-Forwarded-For': '198.18.20.1' },
+      body: JSON.stringify({ email: 'direct1@example.com' }),
+    });
+    const issuedCookie = extractCookieHeader(directVote1);
+    assert.ok(issuedCookie.startsWith('vs_cid='));
+
+    const chReplayRes = await fetch(`${srv.url}/api/challenge`, {
+      headers: { ...BROWSER_HEADERS, Cookie: issuedCookie, 'X-Forwarded-For': '198.18.20.2' },
+    });
+    const chReplay = await chReplayRes.json();
+    await fetch(`${srv.url}/api/vote`, {
+      method: 'POST',
+      headers: {
+        ...BROWSER_HEADERS,
+        'Content-Type': 'application/json',
+        Cookie: issuedCookie,
+        'X-Forwarded-For': '198.18.20.2',
+      },
+      body: JSON.stringify(makeHumanPayload(chReplay, { email: 'direct2@example.com' })),
+    });
+    const replayList = await (await fetch(`${srv.url}/api/admin/attempts`, { headers: { Cookie: adminCookie } })).json();
+    const direct2Row = replayList.items.find((i) => i.rawEmail === 'direct2@example.com');
+    const storageLayer = direct2Row.layerResults.find((l) => l.id === 'storage');
+    assert.equal(storageLayer.checks.find((c) => c.id === 'storage_reuse').status, 'fail');
+
+    // Admin login brute-force rate limit triggers 429 after 10 failures
+    for (let i = 0; i < 10; i++) {
+      await fetch(`${srv.url}/api/admin/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: 'wrong-password' }),
+      });
+    }
+    const rateLimitedLogin = await fetch(`${srv.url}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'secret-test-password' }),
+    });
+    assert.equal(rateLimitedLogin.status, 429);
   } finally {
     await new Promise((resolve) => srv.server.close(resolve));
     srv.repo.close();
+  }
+});
+
+test('Client pure-JS sha256Fallback matches Node crypto.createHash(sha256) across block boundaries', () => {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const voteAppSrc = fs.readFileSync(path.join(dir, '..', 'public', 'js', 'vote-app.js'), 'utf8');
+  const match = voteAppSrc.match(/function sha256Fallback[\s\S]*?\n\}/);
+  assert.ok(match, 'sha256Fallback function not found');
+  const sha256Fallback = new Function(`return ${match[0]}`)();
+
+  const samples = [
+    '',
+    'a',
+    'abc',
+    '0123456789abcdef0123456789abcdef:999',
+    'x'.repeat(55),
+    'x'.repeat(56),
+    'x'.repeat(63),
+    'x'.repeat(64),
+    'x'.repeat(119),
+    'x'.repeat(120),
+    'x'.repeat(128),
+    'Кириллица + emoji 🛡',
+  ];
+  for (const s of samples) {
+    const expected = crypto.createHash('sha256').update(s).digest('hex');
+    assert.equal(sha256Fallback(s), expected, `Mismatch for input length ${s.length}`);
   }
 });

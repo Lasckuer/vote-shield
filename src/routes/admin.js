@@ -11,6 +11,28 @@ function safePasswordEquals(input, expected) {
 
 export function createAdminRouter({ repo, adminPassword, autoAdminToken }) {
   const router = express.Router();
+  const loginFailures = new Map(); // ip -> timestamps[]
+  const LOGIN_WINDOW_MS = 5 * 60 * 1000;
+  const LOGIN_MAX_FAILURES = 10;
+
+  function getClientKey(req) {
+    return req.socket?.remoteAddress || req.ip || 'unknown';
+  }
+
+  function isLoginRateLimited(key) {
+    const now = Date.now();
+    const list = (loginFailures.get(key) || []).filter((ts) => now - ts < LOGIN_WINDOW_MS);
+    if (list.length === 0) loginFailures.delete(key);
+    else loginFailures.set(key, list);
+    return list.length >= LOGIN_MAX_FAILURES;
+  }
+
+  function recordLoginFailure(key) {
+    const now = Date.now();
+    const list = (loginFailures.get(key) || []).filter((ts) => now - ts < LOGIN_WINDOW_MS);
+    list.push(now);
+    loginFailures.set(key, list);
+  }
 
   function isDesktopAutoAuth(req) {
     if (!autoAdminToken) return false;
@@ -38,10 +60,19 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken }) {
   });
 
   router.post('/login', (req, res) => {
+    const clientKey = getClientKey(req);
+    if (isLoginRateLimited(clientKey)) {
+      return res.status(429).json({
+        ok: false,
+        error: 'Слишком много неудачных попыток входа. Повторите через 5 минут.',
+      });
+    }
     const password = req.body?.password;
     if (!safePasswordEquals(password, adminPassword)) {
+      recordLoginFailure(clientKey);
       return res.status(401).json({ ok: false, error: 'Неверный пароль администратора' });
     }
+    loginFailures.delete(clientKey);
     const token = crypto.randomBytes(24).toString('hex');
     repo.createAdminSession(token);
     res.cookie('vs_admin', token, {
@@ -79,8 +110,10 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken }) {
     const verdict = typeof req.query.verdict === 'string' ? req.query.verdict : 'all';
     const layer = typeof req.query.layer === 'string' ? req.query.layer : 'all';
     const search = typeof req.query.search === 'string' ? req.query.search : '';
-    const limit = Math.min(200, Math.max(1, Number(req.query.limit || 100)));
-    const offset = Math.max(0, Number(req.query.offset || 0));
+    const rawLimit = Number(req.query.limit);
+    const rawOffset = Number(req.query.offset);
+    const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, Math.trunc(rawLimit))) : 100;
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
 
     const data = repo.listVotes({ verdict, layer, search, limit, offset });
     res.setHeader('Cache-Control', 'no-store');

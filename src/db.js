@@ -12,6 +12,7 @@ export function initDatabase(dbPath) {
   const db = new DatabaseSync(dbPath);
   if (dbPath !== ':memory:') {
     db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('PRAGMA busy_timeout = 5000;');
   }
   db.exec('PRAGMA foreign_keys = ON;');
 
@@ -311,9 +312,9 @@ export function createDbRepo(db) {
     },
 
     getAllGraphData() {
-      const nodes = db.prepare('SELECT id, type, label, first_seen_ms FROM graph_nodes').all();
+      const nodes = db.prepare('SELECT id, type, label, first_seen_ms FROM graph_nodes ORDER BY first_seen_ms DESC').all();
       const edges = db
-        .prepare('SELECT id, source, target, relation, vote_id, created_at_ms FROM graph_edges ORDER BY id DESC LIMIT 1000')
+        .prepare('SELECT id, source, target, relation, vote_id, created_at_ms FROM graph_edges ORDER BY id DESC LIMIT 2500')
         .all();
       return { nodes, edges };
     },
@@ -435,6 +436,7 @@ export function createDbRepo(db) {
 
     createAdminSession(token, ttlMs = 24 * 60 * 60 * 1000) {
       const now = Date.now();
+      db.prepare('DELETE FROM admin_sessions WHERE expires_at_ms < ?').run(now);
       db.prepare('INSERT INTO admin_sessions (token, created_at_ms, expires_at_ms) VALUES (?, ?, ?)').run(
         token,
         now,

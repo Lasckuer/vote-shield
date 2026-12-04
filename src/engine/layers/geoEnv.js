@@ -53,14 +53,15 @@ function parsePrimaryLang(headerValue) {
   return first.split('-')[0];
 }
 
-export function runGeoEnvLayer({ req, body, networkContext }) {
+export function runGeoEnvLayer({ req, body, networkContext, settings = {} }) {
   const checks = [];
   let rawScore = 0;
 
-  const geo = body.geoEnv || {};
+  const geo = body.geoEnv && typeof body.geoEnv === 'object' ? body.geoEnv : {};
   const headers = req.headers || {};
   const httpIp = networkContext?.ip || '127.0.0.1';
   const externalIntel = networkContext?.externalIntel || null;
+  const trustProxyHeaders = settings.trustProxyHeaders !== false;
 
   // 1. Timezone vs Date.getTimezoneOffset() consistency
   const tz = typeof geo.timezone === 'string' ? geo.timezone.trim() : '';
@@ -198,9 +199,11 @@ export function runGeoEnvLayer({ req, body, networkContext }) {
     });
   }
 
-  // 4. GeoIP country/timezone vs browser timezone coherence (from external GeoIP API or reverse-proxy headers)
-  const geoCountry = (externalIntel?.countryCode || headers['cf-ipcountry'] || headers['x-geo-country'] || '').toString().toUpperCase();
-  const geoTimezone = (externalIntel?.timezone || headers['x-geo-timezone'] || '').toString().trim();
+  // 4. GeoIP country/timezone vs browser timezone coherence (from external GeoIP API or trusted reverse-proxy headers)
+  const proxyCountry = trustProxyHeaders ? headers['cf-ipcountry'] || headers['x-geo-country'] || '' : '';
+  const proxyTimezone = trustProxyHeaders ? headers['x-geo-timezone'] || '' : '';
+  const geoCountry = (externalIntel?.countryCode || proxyCountry).toString().toUpperCase();
+  const geoTimezone = (externalIntel?.timezone || proxyTimezone).toString().trim();
 
   if (geoTimezone && tz) {
     const geoOffset = getExpectedJsOffsetMinutes(geoTimezone);

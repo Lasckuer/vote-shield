@@ -9,7 +9,7 @@ export function createVoteRouter({ repo, secretKey, dnsResolver }) {
 
   function ensureClientCookie(req, res) {
     const existing = verifyCookieToken(req.cookies?.vs_cid, secretKey);
-    if (existing.valid) return existing.id;
+    if (existing.valid) return { id: existing.id, isNew: false };
     const newId = generateClientId();
     const signed = signCookieToken(newId, secretKey);
     res.cookie('vs_cid', signed, {
@@ -18,7 +18,7 @@ export function createVoteRouter({ repo, secretKey, dnsResolver }) {
       maxAge: 365 * 24 * 60 * 60 * 1000,
       path: '/',
     });
-    return newId;
+    return { id: newId, isNew: true };
   }
 
   router.get('/challenge', (req, res) => {
@@ -51,6 +51,9 @@ export function createVoteRouter({ repo, secretKey, dnsResolver }) {
       }
 
       const settings = repo.getSettings();
+      // Ensure HttpOnly tracking cookie is persisted on the client and linked to this vote record
+      const cookieInfo = ensureClientCookie(req, res);
+
       const result = await evaluateVoteAttempt({
         req,
         body,
@@ -58,10 +61,8 @@ export function createVoteRouter({ repo, secretKey, dnsResolver }) {
         settings,
         secretKey,
         dnsResolver,
+        issuedCookieId: cookieInfo.id,
       });
-
-      // Ensure HttpOnly tracking cookie is persisted on the client
-      ensureClientCookie(req, res);
 
       if (result.userVisibleResult === 'rejected') {
         return res.status(403).json({

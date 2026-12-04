@@ -18,6 +18,10 @@ export function createApp(overrides = {}) {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Referrer-Policy', 'same-origin');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+    );
     next();
   });
 
@@ -67,7 +71,16 @@ export function startServer(overrides = {}) {
         url: `http://${config.host}:${actualPort}`,
       });
     });
-    server.on('error', reject);
+    server.on('error', (err) => {
+      if (!overrides.repo) {
+        try {
+          repo.close();
+        } catch {
+          // ignore close error
+        }
+      }
+      reject(err);
+    });
   });
 }
 

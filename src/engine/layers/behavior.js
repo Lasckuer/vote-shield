@@ -86,7 +86,7 @@ export function runBehaviorLayer({ body }) {
   const mouseMoves = Number(beh.mouseMoves || 0);
   const touchEvents = Number(beh.touchEvents || 0);
   const keystrokes = Number(beh.keystrokes || 0);
-  const submitTrusted = beh.submitTrusted !== false;
+  const submitTrusted = beh.submitTrusted === true;
   const clickTrusted = beh.clickTrusted !== false;
 
   if (!submitTrusted || !clickTrusted) {

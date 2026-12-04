@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 
 export function signNonce(nonce, secretKey) {
-  return crypto.createHmac('sha256', secretKey).update(nonce).digest('hex').slice(0, 32);
+  return crypto.createHmac('sha256', secretKey).update(String(nonce)).digest('hex').slice(0, 32);
 }
 
 export function issueChallenge(repo, { ip, difficulty = 3, secretKey, ttlMs = 5 * 60 * 1000 }) {
@@ -26,12 +26,19 @@ export function verifyPowHash(nonce, solution, difficulty) {
   return hash.startsWith('0'.repeat(difficulty));
 }
 
-export function verifyChallenge(repo, { challenge, ip, secretKey, expectedDifficulty }) {
-  if (!challenge || !challenge.nonce || !challenge.sig) {
+export function verifyChallenge(repo, { challenge, ip, secretKey }) {
+  if (
+    !challenge ||
+    typeof challenge !== 'object' ||
+    typeof challenge.nonce !== 'string' ||
+    !challenge.nonce ||
+    typeof challenge.sig !== 'string' ||
+    !challenge.sig
+  ) {
     return {
       ok: false,
       code: 'missing_challenge',
-      detail: 'Отсутствует одноразовый серверный PoW-челлендж (вероятна прямая HTTP-отправка мимо страницы)',
+      detail: 'Отсутствует или некорректен одноразовый серверный PoW-челлендж (вероятна прямая HTTP-отправка мимо страницы)',
       ipMismatch: false,
     };
   }
@@ -63,7 +70,7 @@ export function verifyChallenge(repo, { challenge, ip, secretKey, expectedDiffic
     };
   }
 
-  const difficulty = Math.max(consumed.row.difficulty, expectedDifficulty || 0);
+  const difficulty = Number(consumed.row.difficulty || 0);
   if (!verifyPowHash(challenge.nonce, challenge.solution, difficulty)) {
     return {
       ok: false,

@@ -61,8 +61,14 @@ resetDialog.addEventListener('close', async () => {
   const action = resetDialog.returnValue;
   resetDialog.returnValue = '';
   if (action === 'confirm') {
-    await apiFetch('/api/admin/reset', { method: 'DELETE' });
-    await refreshAll();
+    try {
+      await apiFetch('/api/admin/reset', { method: 'DELETE' });
+      const inspector = document.getElementById('graph-node-inspector');
+      if (inspector) inspector.hidden = true;
+      await refreshAll();
+    } catch {
+      // handled by auth redirect or transient network issue
+    }
   }
 });
 
@@ -151,32 +157,64 @@ async function checkSession() {
   }
 }
 
+const supportsUserInvalid = CSS.supports('selector(:user-invalid)');
+const syncPasswordAria = () => {
+  const invalid = supportsUserInvalid
+    ? passwordInput.matches(':user-invalid')
+    : passwordInput.classList.contains('user-invalid-fallback');
+  passwordInput.setAttribute('aria-invalid', invalid ? 'true' : 'false');
+  const errorId = passwordInput.dataset.error;
+  if (errorId) {
+    const ids = (passwordInput.getAttribute('aria-describedby') || '').split(/\s+/).filter((id) => id && id !== errorId);
+    if (invalid) ids.push(errorId);
+    if (ids.length) passwordInput.setAttribute('aria-describedby', ids.join(' '));
+  }
+};
+
 passwordInput.setAttribute('aria-invalid', 'false');
+passwordInput.addEventListener('input', () => {
+  if (!supportsUserInvalid) {
+    passwordInput.classList.toggle('user-invalid-fallback', !passwordInput.validity.valid);
+  }
+  syncPasswordAria();
+});
 passwordInput.addEventListener('blur', () => {
-  passwordInput.setAttribute('aria-invalid', passwordInput.matches(':user-invalid') ? 'true' : 'false');
+  if (!supportsUserInvalid) {
+    passwordInput.classList.toggle('user-invalid-fallback', !passwordInput.validity.valid);
+  }
+  syncPasswordAria();
 });
 
 loginForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   loginError.hidden = true;
   if (!loginForm.checkValidity()) {
+    if (!supportsUserInvalid) passwordInput.classList.add('user-invalid-fallback');
+    syncPasswordAria();
     passwordInput.setAttribute('aria-invalid', 'true');
     passwordInput.focus();
     return;
   }
-  const res = await fetch('/api/admin/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'same-origin',
-    body: JSON.stringify({ password: passwordInput.value }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (res.ok && data.authenticated) {
-    passwordInput.value = '';
-    showAdmin();
-    await Promise.all([refreshAll(), loadSettings()]);
-  } else {
-    loginError.textContent = data.error || 'Неверный пароль';
+  try {
+    const res = await fetch('/api/admin/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ password: passwordInput.value }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.authenticated) {
+      passwordInput.value = '';
+      passwordInput.classList.remove('user-invalid-fallback');
+      passwordInput.setAttribute('aria-invalid', 'false');
+      showAdmin();
+      await Promise.all([refreshAll(), loadSettings()]);
+    } else {
+      loginError.textContent = data.error || 'Неверный пароль';
+      loginError.hidden = false;
+    }
+  } catch {
+    loginError.textContent = 'Ошибка соединения с сервером';
     loginError.hidden = false;
   }
 });
@@ -345,7 +383,13 @@ async function loadAttempts() {
 }
 
 async function openAttemptDetail(id) {
-  const item = await apiFetch(`/api/admin/attempts/${id}`);
+  let item;
+  try {
+    item = await apiFetch(`/api/admin/attempts/${id}`);
+  } catch {
+    return;
+  }
+  if (!item || !item.id) return;
 
   dialogTitle.textContent = `Попытка #${item.id} — ${item.rawEmail}`;
   dialogSubtitle.textContent = `${formatTime(item.createdAt)} · IP: ${item.ip} · Канонический email: ${item.canonicalEmail}`;
@@ -460,12 +504,16 @@ async function loadGraph() {
       .join('');
   }
 
-  // Filter out broad subnet/canvas/pattern if graph is very large so it stays legible
-  const visibleNodes = data.nodes.filter((n) => n.type !== 'subnet' && n.type !== 'canvas').slice(0, 80);
+  // Filter out broad subnet/canvas and keep the most connected / most recent 80 nodes legible
+  const visibleNodes = data.nodes
+    .filter((n) => n.type !== 'subnet' && n.type !== 'canvas')
+    .sort((a, b) => (b.degree || 0) - (a.degree || 0) || (b.first_seen_ms || 0) - (a.first_seen_ms || 0))
+    .slice(0, 80);
   const visibleSet = new Set(visibleNodes.map((n) => n.id));
   const visibleEdges = data.edges.filter((e) => visibleSet.has(e.source) && visibleSet.has(e.target));
 
   if (!visibleNodes.length) {
+    inspector.hidden = true;
     svg.innerHTML =
       '<text x="450" y="260" text-anchor="middle" fill="#94a3b8" font-size="15">Граф пуст — отправьте несколько голосов для визуализации связей</text>';
     return;
@@ -658,16 +706,25 @@ settingsForm.addEventListener('submit', async (e) => {
     layers,
   };
 
-  await apiFetch('/api/admin/settings', {
-    method: 'PUT',
-    body: JSON.stringify(payload),
-  });
+  try {
+    const resp = await apiFetch('/api/admin/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
 
-  settingsSavedMsg.textContent = 'Настройки сохранены ✓';
-  await loadStats();
-  setTimeout(() => {
-    settingsSavedMsg.textContent = '';
-  }, 3000);
+    if (resp?.settings) {
+      document.getElementById('set-riskThreshold').value = resp.settings.riskThreshold;
+      document.getElementById('set-flagThreshold').value = resp.settings.flagThreshold;
+    }
+
+    settingsSavedMsg.textContent = 'Настройки сохранены ✓';
+    await loadStats();
+    setTimeout(() => {
+      settingsSavedMsg.textContent = '';
+    }, 3000);
+  } catch {
+    settingsSavedMsg.textContent = 'Ошибка сохранения настроек';
+  }
 });
 
 openResetDialogBtn.addEventListener('click', () => {

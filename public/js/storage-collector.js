@@ -126,9 +126,9 @@ export async function collectStorageSignals() {
 
   const [indexedDbId, cacheId] = await Promise.all([readIndexedDb(), readCacheToken()]);
 
-  // Detect partial storage clearing (e.g. localStorage cleared while IndexedDB/Cache still holds previous token)
+  // Detect partial storage clearing or tampering (e.g. localStorage cleared/modified while IndexedDB/Cache still holds original token)
   let restoredFromBackup = null;
-  let canonicalToken = localStorageId || indexedDbId || cacheId || sessionStorageId;
+  let canonicalToken = indexedDbId || cacheId || localStorageId || sessionStorageId;
 
   if (!localStorageId && indexedDbId) {
     restoredFromBackup = 'IndexedDB';
@@ -136,11 +136,15 @@ export async function collectStorageSignals() {
   } else if (!localStorageId && cacheId) {
     restoredFromBackup = 'Cache API';
     canonicalToken = cacheId;
-  } else if (!indexedDbId && localStorageId) {
-    // Only flag as restored if sessionStorage also existed earlier or cache existed
-    if (cacheId && cacheId === localStorageId) {
-      restoredFromBackup = 'localStorage+Cache (IndexedDB очищен)';
-    }
+  } else if (localStorageId && indexedDbId && localStorageId !== indexedDbId) {
+    restoredFromBackup = 'IndexedDB (конфликт с localStorage)';
+    canonicalToken = indexedDbId;
+  } else if (localStorageId && cacheId && localStorageId !== cacheId) {
+    restoredFromBackup = 'Cache API (конфликт с localStorage)';
+    canonicalToken = cacheId;
+  } else if (!indexedDbId && localStorageId && cacheId && cacheId === localStorageId) {
+    restoredFromBackup = 'localStorage+Cache (IndexedDB очищен)';
+    canonicalToken = localStorageId;
   }
 
   if (!canonicalToken) {
