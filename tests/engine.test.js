@@ -741,3 +741,42 @@ test('Strict MX / Null MX / SPF / DMARC DNS checks and External Email API integr
     await repo.close();
   }
 });
+
+test('Vercel URL-encoded x-vercel-ip-timezone header is decoded for GeoIP mismatch checks', async () => {
+  const repo = initDatabase(':memory:');
+  try {
+    const settings = await repo.saveSettings({ trustProxyHeaders: true });
+
+    // Mismatch: Vercel sends URL-encoded America%2FNew_York while browser is in Europe/Moscow
+    const subMismatch = await makeCleanSubmission(repo, {
+      ip: '198.18.90.1',
+      email: 'elena.sokolova@example.com',
+      headers: { 'x-vercel-ip-country': 'US', 'x-vercel-ip-timezone': 'America%2FNew_York' },
+    });
+    const rMismatch = await evaluateVoteAttempt({
+      ...subMismatch,
+      repo,
+      settings,
+      secretKey: SECRET,
+      dnsResolver: mockDnsOk,
+    });
+    assert.equal(getCheck(rMismatch, 'geo_env', 'geo_tz_match').status, 'fail');
+
+    // Match: Vercel sends URL-encoded Europe%2FMoscow matching browser Europe/Moscow
+    const subMatch = await makeCleanSubmission(repo, {
+      ip: '198.18.90.2',
+      email: 'dmitry.volkov@example.com',
+      headers: { 'x-vercel-ip-country': 'RU', 'x-vercel-ip-timezone': 'Europe%2FMoscow' },
+    });
+    const rMatch = await evaluateVoteAttempt({
+      ...subMatch,
+      repo,
+      settings,
+      secretKey: SECRET,
+      dnsResolver: mockDnsOk,
+    });
+    assert.equal(getCheck(rMatch, 'geo_env', 'geo_tz_match').status, 'pass');
+  } finally {
+    await repo.close();
+  }
+});

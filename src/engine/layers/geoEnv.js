@@ -229,19 +229,29 @@ export async function runGeoEnvLayer({
   }
 
   // 4. GeoIP country/timezone vs browser timezone coherence (from external GeoIP API or trusted reverse-proxy headers)
+  const decodeHeaderSafe = (val) => {
+    const str = String(val || '').trim();
+    if (!str) return '';
+    try {
+      return decodeURIComponent(str);
+    } catch {
+      return str;
+    }
+  };
   const proxyCountry = trustProxyHeaders
     ? headers['cf-ipcountry'] || headers['x-vercel-ip-country'] || headers['x-geo-country'] || ''
     : '';
   const proxyTimezone = trustProxyHeaders
-    ? headers['x-geo-timezone'] || headers['x-vercel-ip-timezone'] || ''
+    ? decodeHeaderSafe(headers['x-geo-timezone'] || headers['x-vercel-ip-timezone'] || '')
     : '';
-  const geoCountry = (externalIntel?.countryCode || proxyCountry).toString().toUpperCase();
-  const geoTimezone = (externalIntel?.timezone || proxyTimezone).toString().trim();
+  const geoCountry = (externalIntel?.countryCode || proxyCountry).toString().trim().toUpperCase();
+  const geoTimezone = decodeHeaderSafe(externalIntel?.timezone || proxyTimezone);
 
-  if (geoTimezone && tz) {
-    const geoOffset = getExpectedJsOffsetMinutes(geoTimezone);
-    const clientOffset = getExpectedJsOffsetMinutes(tz);
-    if (geoOffset !== null && clientOffset !== null && Math.abs(geoOffset - clientOffset) > 120) {
+  const geoOffset = geoTimezone ? getExpectedJsOffsetMinutes(geoTimezone) : null;
+  const clientOffset = tz ? getExpectedJsOffsetMinutes(tz) : null;
+
+  if (geoTimezone && tz && geoOffset !== null && clientOffset !== null) {
+    if (Math.abs(geoOffset - clientOffset) > 120) {
       rawScore += 32;
       checks.push({
         id: 'geo_tz_match',
