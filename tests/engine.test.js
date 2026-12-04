@@ -394,7 +394,7 @@ test('Layer 6 (Email & Graph): normalizes aliases, catches disposable/NXDOMAIN, 
 
     const timeoutSub = await makeCleanSubmission(repo, { ip: '198.18.6.3', email: 'validuser@example.org' });
     const rTimeout = await evaluateVoteAttempt({ ...timeoutSub, repo, settings, secretKey: SECRET, dnsResolver: mockDnsTimeout });
-    assert.equal(getCheck(rTimeout, 'email_graph', 'dns_mx').status, 'pass');
+    assert.equal(getCheck(rTimeout, 'email_graph', 'dns_mx').status, 'unverified');
     assert.equal(rTimeout.verdict, 'accepted');
 
     // 3. Ordinary Gmail dot (ivan.petrov@gmail.com) gets 0 risk on first vote, while alias duplicate bypass is caught
@@ -441,13 +441,13 @@ test('Regression: trustProxyHeaders=false blocks geo header spoofing, non-string
   try {
     const settingsNoProxy = await repo.saveSettings({ powDifficulty: 2, trustProxyHeaders: false });
 
-    // 1. Spoofed CF-IPCountry ignored when trustProxyHeaders=false
+    // 1. Spoofed CF-IPCountry ignored when trustProxyHeaders=false (check honestly reports unverified, 0 risk)
     const geoSub = await makeCleanSubmission(repo, {
       ip: '198.18.8.1',
       headers: { 'cf-ipcountry': 'US', 'x-geo-timezone': 'America/New_York' },
     });
     const rGeo = await evaluateVoteAttempt({ ...geoSub, repo, settings: settingsNoProxy, secretKey: SECRET, dnsResolver: mockDnsOk });
-    assert.equal(getCheck(rGeo, 'geo_env', 'geo_tz_match').status, 'pass');
+    assert.equal(getCheck(rGeo, 'geo_env', 'geo_tz_match').status, 'unverified');
     assert.equal(rGeo.riskScore, 0);
 
     // 2. Non-string PoW nonce/sig handled without throwing TypeError
@@ -471,6 +471,221 @@ test('Regression: trustProxyHeaders=false blocks geo header spoofing, non-string
     });
     const rUntrusted = await evaluateVoteAttempt({ ...untrustedSub, repo, settings: settingsNoProxy, secretKey: SECRET, dnsResolver: mockDnsOk });
     assert.equal(getCheck(rUntrusted, 'behavior', 'event_trust').status, 'fail');
+  } finally {
+    await repo.close();
+  }
+});
+
+test('Strict cross-checks fail Layer 1 (IP) & Layer 4 (Geo/Env) for different emails, and localhost honestly reports unverified or auto-detects external IP', async () => {
+  const repo = initDatabase(':memory:');
+  try {
+    const settings = await repo.saveSettings({
+      powDifficulty: 2,
+      strictCrossChecks: true,
+      autoDetectLocalExternalIp: false,
+    });
+
+    // 1. Localhost vote #1: unverified GeoIP / WebRTC / local IP reputation (NOT misleading 'pass')
+    const local1 = await makeCleanSubmission(repo, {
+      ip: '127.0.0.1',
+      email: 'ivan.smirnov@example.com',
+    });
+    const rLocal1 = await evaluateVoteAttempt({ ...local1, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(rLocal1.verdict, 'accepted');
+    assert.equal(getCheck(rLocal1, 'network', 'ip_reputation').status, 'unverified');
+    assert.equal(getCheck(rLocal1, 'geo_env', 'webrtc_ip_leak').status, 'unverified');
+    assert.equal(getCheck(rLocal1, 'geo_env', 'geo_tz_match').status, 'unverified');
+    assert.equal(getCheck(rLocal1, 'network', 'ip_multi_account').status, 'pass');
+    assert.equal(getCheck(rLocal1, 'geo_env', 'geo_env_cross_account').status, 'pass');
+
+    // 2. Localhost vote #2 with DIFFERENT email, fresh fingerprint & fresh storage from same IP + same geo/env:
+    // Both Layer 1 (ip_multi_account) AND Layer 4 (geo_env_cross_account) MUST FAIL!
+    const local2 = await makeCleanSubmission(repo, {
+      ip: '127.0.0.1',
+      email: 'elena.kuznetsova@example.com',
+    });
+    const rLocal2 = await evaluateVoteAttempt({ ...local2, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(getCheck(rLocal2, 'network', 'ip_multi_account').status, 'fail');
+    assert.equal(getCheck(rLocal2, 'geo_env', 'geo_env_cross_account').status, 'fail');
+    assert.equal(getLayer(rLocal2, 'geo_env').status, 'failed');
+    assert.equal(rLocal2.verdict, 'silent_blocked');
+
+    // 3. Different IP (e.g. VPN switch) with SAME PC fingerprint + same geo/env + different email -> Layer 4 cross-check ALSO fails!
+    const vpnSwitch = await makeCleanSubmission(repo, {
+      ip: '198.18.55.1',
+      email: 'sergey.volkov@example.com',
+      fingerprint: local1.body.fingerprint,
+    });
+    const rVpn = await evaluateVoteAttempt({ ...vpnSwitch, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(getCheck(rVpn, 'geo_env', 'geo_env_cross_account').status, 'fail');
+    assert.equal(getLayer(rVpn, 'geo_env').status, 'failed');
+
+    // 4. Localhost autoDetectLocalExternalIp resolves external IP & GeoIP via fetchFn and verifies real GeoIP vs timezone
+    const autoSettings = await repo.saveSettings({ autoDetectLocalExternalIp: true });
+    const mockExternalFetch = async () => ({
+      ok: true,
+      json: async () => ({
+        status: 'success',
+        query: '93.184.216.99',
+        countryCode: 'US',
+        timezone: 'America/New_York',
+        isp: 'Residential ISP',
+        as: 'AS15133',
+        proxy: false,
+        hosting: false,
+      }),
+    });
+    const localAuto = await makeCleanSubmission(repo, {
+      ip: '127.0.0.1',
+      email: 'maria.orlova@example.com',
+      timezone: 'Europe/Moscow', // contradicts resolved US / America/New_York!
+    });
+    const rAuto = await evaluateVoteAttempt({
+      ...localAuto,
+      repo,
+      settings: autoSettings,
+      secretKey: SECRET,
+      dnsResolver: mockDnsOk,
+      fetchFn: mockExternalFetch,
+    });
+    assert.equal(rAuto.ip, '93.184.216.99');
+    assert.equal(getCheck(rAuto, 'network', 'ip_reputation').status, 'pass');
+    assert.equal(getCheck(rAuto, 'geo_env', 'geo_tz_match').status, 'fail');
+  } finally {
+    await repo.close();
+  }
+});
+
+test('Email authenticity detector catches random/gibberish/junk/typosquat emails while passing real human emails', async () => {
+  const repo = initDatabase(':memory:');
+  try {
+    const settings = await repo.saveSettings({ powDifficulty: 2, enableEmailQualityCheck: true });
+
+    const junkEmails = [
+      'asdfghjkl@gmail.com',
+      'qwertyuiop@yandex.ru',
+      'xkqzpvnm@gmail.com',
+      'sdfsdfsdf@mail.ru',
+      'aaaaa123@gmail.com',
+      'test123@gmail.com',
+      '123456@gmail.com',
+      'abc@gmail.com',
+      'ivan.petrov@gamil.com',
+      'k9x2m7q4p8w1@gmail.com',
+      'someone@domain.invalid',
+    ];
+
+    for (let i = 0; i < junkEmails.length; i++) {
+      const sub = await makeCleanSubmission(repo, {
+        ip: `198.18.70.${i + 1}`,
+        email: junkEmails[i],
+      });
+      const res = await evaluateVoteAttempt({ ...sub, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+      const chk = getCheck(res, 'email_graph', 'email_authenticity');
+      assert.equal(chk.status, 'fail', `Expected junk email "${junkEmails[i]}" to fail email_authenticity`);
+      assert.ok(chk.score >= 40, `Expected high penalty for "${junkEmails[i]}"`);
+    }
+
+    const realEmails = [
+      'ivan.petrov@gmail.com',
+      'elena_smirnova92@yandex.ru',
+      'dmitry.krylov@mail.ru',
+      'vstrecha.moscow@example.com',
+      'olga.sokolova@outlook.com',
+    ];
+
+    for (let i = 0; i < realEmails.length; i++) {
+      const sub = await makeCleanSubmission(repo, {
+        ip: `198.18.71.${i + 1}`,
+        email: realEmails[i],
+      });
+      const res = await evaluateVoteAttempt({ ...sub, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+      assert.equal(getCheck(res, 'email_graph', 'email_authenticity').status, 'pass', `False positive on "${realEmails[i]}"`);
+      assert.equal(res.riskScore, 0, `Expected 0 risk on real email "${realEmails[i]}"`);
+    }
+  } finally {
+    await repo.close();
+  }
+});
+
+test('Strict MX / Null MX / SPF / DMARC DNS checks and External Email API integration', async () => {
+  const repo = initDatabase(':memory:');
+  try {
+    const settings = await repo.saveSettings({ powDifficulty: 2, strictEmailDns: true });
+
+    // 1. Null MX (RFC 7505) fails immediately
+    const nullMxResolver = {
+      resolveMx: async () => [{ exchange: '.', priority: 0 }],
+      resolve4: async () => ['93.184.216.34'],
+      resolveTxt: async () => [['v=spf1 -all']],
+    };
+    const subNull = await makeCleanSubmission(repo, { ip: '198.18.80.1', email: 'alex.norm@parked-domain.com' });
+    const rNull = await evaluateVoteAttempt({ ...subNull, repo, settings, secretKey: SECRET, dnsResolver: nullMxResolver });
+    assert.equal(getCheck(rNull, 'email_graph', 'dns_mx').status, 'fail');
+    assert.equal(rNull.verdict, 'silent_blocked');
+
+    // 2. strictEmailDns rejects A-record-only domain without MX and rejects missing SPF+DMARC
+    const aOnlyNoSpfResolver = {
+      resolveMx: async () => [],
+      resolve4: async () => ['93.184.216.34'],
+      resolveTxt: async () => [],
+    };
+    const subStrict = await makeCleanSubmission(repo, { ip: '198.18.80.2', email: 'anna.morozova@nomail-site.org' });
+    const rStrict = await evaluateVoteAttempt({ ...subStrict, repo, settings, secretKey: SECRET, dnsResolver: aOnlyNoSpfResolver });
+    assert.equal(getCheck(rStrict, 'email_graph', 'dns_mx').status, 'fail');
+    assert.equal(getCheck(rStrict, 'email_graph', 'email_dns_auth').status, 'fail');
+    assert.equal(rStrict.verdict, 'silent_blocked');
+
+    // 3. Valid MX + SPF + DMARC passes cleanly
+    const fullDnsOk = {
+      resolveMx: async () => [{ exchange: 'mx1.goodmail.org', priority: 10 }],
+      resolve4: async () => ['93.184.216.34'],
+      resolveTxt: async (host) =>
+        host.startsWith('_dmarc.')
+          ? [['v=DMARC1; p=quarantine; rua=mailto:dmarc@goodmail.org']]
+          : [['v=spf1 include:_spf.goodmail.org ~all']],
+    };
+    const subGood = await makeCleanSubmission(repo, { ip: '198.18.80.3', email: 'pavel.orlov@goodmail.org' });
+    const rGood = await evaluateVoteAttempt({ ...subGood, repo, settings, secretKey: SECRET, dnsResolver: fullDnsOk });
+    assert.equal(getCheck(rGood, 'email_graph', 'dns_mx').status, 'pass');
+    assert.equal(getCheck(rGood, 'email_graph', 'email_dns_auth').status, 'pass');
+    assert.equal(rGood.riskScore, 0);
+
+    // 4. External Email Verification API catches undeliverable address and passes deliverable address
+    const apiSettings = await repo.saveSettings({
+      strictEmailDns: false,
+      emailApiProvider: 'abstract',
+      emailApiKey: 'test-key-123',
+    });
+    const subBadApi = await makeCleanSubmission(repo, { ip: '198.18.80.4', email: 'nonexistent.user@goodmail.org' });
+    const rBadApi = await evaluateVoteAttempt({
+      ...subBadApi,
+      repo,
+      settings: apiSettings,
+      secretKey: SECRET,
+      dnsResolver: fullDnsOk,
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({ deliverability: 'UNDELIVERABLE', is_smtp_valid: { value: false } }),
+      }),
+    });
+    assert.equal(getCheck(rBadApi, 'email_graph', 'email_api').status, 'fail');
+    assert.equal(rBadApi.verdict, 'silent_blocked');
+
+    const subGoodApi = await makeCleanSubmission(repo, { ip: '198.18.80.5', email: 'real.human@goodmail.org' });
+    const rGoodApi = await evaluateVoteAttempt({
+      ...subGoodApi,
+      repo,
+      settings: apiSettings,
+      secretKey: SECRET,
+      dnsResolver: fullDnsOk,
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({ deliverability: 'DELIVERABLE', quality_score: 0.95, is_smtp_valid: { value: true } }),
+      }),
+    });
+    assert.equal(getCheck(rGoodApi, 'email_graph', 'email_api').status, 'pass');
+    assert.equal(rGoodApi.riskScore, 0);
   } finally {
     await repo.close();
   }

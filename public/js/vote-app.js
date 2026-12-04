@@ -7,9 +7,20 @@ const form = document.getElementById('vote-form');
 const emailInput = document.getElementById('email');
 const honeypotInput = document.getElementById('website');
 const voteBtn = document.getElementById('vote-btn');
+const voteBtnLabel = document.getElementById('vote-btn-label');
 const feedbackEl = document.getElementById('form-feedback');
 const successPanel = document.getElementById('success-panel');
 const resultTitle = document.getElementById('result-title');
+const otpStepEl = document.getElementById('otp-step');
+const otpCodeInput = document.getElementById('otp-code');
+const otpTargetEmailEl = document.getElementById('otp-target-email');
+const resendOtpBtn = document.getElementById('resend-otp-btn');
+const changeEmailBtn = document.getElementById('change-email-btn');
+
+let requireEmailOtp = false;
+let activeOtpId = null;
+let activeOtpEmail = '';
+let resendCountdownTimer = null;
 
 // --- Accessible :user-invalid + ARIA sync (modern-web-guidance: validate-input-after-interaction) ---
 const linkError = (el, shown) => {
@@ -111,12 +122,128 @@ async function fetchChallenge() {
   const res = await fetch('/api/challenge', { credentials: 'same-origin', cache: 'no-store' });
   if (!res.ok) throw new Error('Не удалось получить защитный токен');
   cachedChallenge = await res.json();
+  requireEmailOtp = Boolean(cachedChallenge.requireEmailOtp);
+  syncSubmitButtonLabel();
   // Pre-solve PoW in the background while the user fills the email field
   cachedPow = {
     nonce: cachedChallenge.nonce,
     promise: solvePow(cachedChallenge.nonce, cachedChallenge.difficulty),
   };
   return cachedChallenge;
+}
+
+function syncSubmitButtonLabel() {
+  if (!voteBtnLabel) return;
+  if (!requireEmailOtp) {
+    voteBtnLabel.textContent = 'Голосовать';
+  } else if (activeOtpId) {
+    voteBtnLabel.textContent = 'Подтвердить код и проголосовать';
+  } else {
+    voteBtnLabel.textContent = 'Получить код на почту';
+  }
+}
+
+function startResendCooldown(seconds = 30) {
+  clearInterval(resendCountdownTimer);
+  let left = Math.max(1, Number(seconds) || 30);
+  if (!resendOtpBtn) return;
+  resendOtpBtn.disabled = true;
+  resendOtpBtn.textContent = `Повторно через ${left} с`;
+  resendCountdownTimer = setInterval(() => {
+    left -= 1;
+    if (left <= 0) {
+      clearInterval(resendCountdownTimer);
+      resendCountdownTimer = null;
+      resendOtpBtn.disabled = false;
+      resendOtpBtn.textContent = 'Отправить код повторно';
+    } else {
+      resendOtpBtn.textContent = `Повторно через ${left} с`;
+    }
+  }, 1000);
+}
+
+function resetOtpStep() {
+  activeOtpId = null;
+  activeOtpEmail = '';
+  clearInterval(resendCountdownTimer);
+  resendCountdownTimer = null;
+  if (otpStepEl) otpStepEl.hidden = true;
+  if (otpCodeInput) {
+    otpCodeInput.value = '';
+    otpCodeInput.required = false;
+  }
+  emailInput.readOnly = false;
+  syncSubmitButtonLabel();
+}
+
+function enterOtpStep(otpId, email, cooldownSec) {
+  activeOtpId = otpId;
+  activeOtpEmail = email;
+  if (otpTargetEmailEl) otpTargetEmailEl.textContent = email;
+  if (otpStepEl) otpStepEl.hidden = false;
+  if (otpCodeInput) {
+    otpCodeInput.value = '';
+    otpCodeInput.required = true;
+    otpCodeInput.focus();
+  }
+  emailInput.readOnly = true;
+  syncSubmitButtonLabel();
+  startResendCooldown(cooldownSec || 30);
+}
+
+function showFeedbackInfo(msg) {
+  feedbackEl.textContent = msg;
+  feedbackEl.className = 'feedback info';
+  feedbackEl.hidden = false;
+}
+
+if (otpCodeInput) {
+  otpCodeInput.addEventListener('input', () => {
+    const cleaned = otpCodeInput.value.replace(/\D+/g, '').slice(0, 6);
+    if (otpCodeInput.value !== cleaned) otpCodeInput.value = cleaned;
+  });
+}
+
+if (changeEmailBtn) {
+  changeEmailBtn.addEventListener('click', () => {
+    feedbackEl.hidden = true;
+    resetOtpStep();
+    emailInput.focus();
+  });
+}
+
+async function requestEmailOtpCode(email) {
+  const res = await fetch('/api/email-otp/request', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    body: JSON.stringify({ email }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) {
+    throw Object.assign(new Error(data.message || 'Не удалось отправить код подтверждения.'), { data });
+  }
+  return data;
+}
+
+if (resendOtpBtn) {
+  resendOtpBtn.addEventListener('click', async () => {
+    const email = (activeOtpEmail || emailInput.value).trim();
+    if (!email) return;
+    resendOtpBtn.disabled = true;
+    feedbackEl.hidden = true;
+    try {
+      const data = await requestEmailOtpCode(email);
+      activeOtpId = data.otpId;
+      showFeedbackInfo('Новый 6-значный код отправлен на вашу почту.');
+      startResendCooldown(data.cooldownSec || 30);
+      otpCodeInput?.focus();
+    } catch (err) {
+      showFeedbackError(err.message || 'Не удалось повторно отправить код.');
+      if (err.data?.retryAfterSec) startResendCooldown(err.data.retryAfterSec);
+      else resendOtpBtn.disabled = false;
+    }
+  });
 }
 
 function sha256Fallback(ascii) {
@@ -209,7 +336,8 @@ form.addEventListener('submit', async (event) => {
       emailInput.classList.add('user-invalid-fallback');
     }
     syncEmailAria(false);
-    emailInput.focus();
+    if (!emailInput.validity.valid) emailInput.focus();
+    else if (otpCodeInput && !otpStepEl?.hidden && !otpCodeInput.validity.valid) otpCodeInput.focus();
     return;
   }
 
@@ -218,13 +346,24 @@ form.addEventListener('submit', async (event) => {
   voteBtn.classList.add('loading');
 
   try {
-    // Ensure fresh challenge
+    // Ensure fresh challenge (and up-to-date requireEmailOtp flag)
     let ch = cachedChallenge;
     let powPromise = cachedPow && ch && cachedPow.nonce === ch.nonce ? cachedPow.promise : null;
     if (!ch || Date.now() >= ch.expiresAt - 5000) {
       ch = await fetchChallenge();
       powPromise = cachedPow?.nonce === ch.nonce ? cachedPow.promise : null;
     }
+
+    const emailVal = emailInput.value.trim();
+
+    // Step 1 when 6-digit email OTP is required: send verification code first
+    if (requireEmailOtp && !activeOtpId) {
+      const otpResp = await requestEmailOtpCode(emailVal);
+      enterOtpStep(otpResp.otpId, emailVal, otpResp.cooldownSec);
+      showFeedbackInfo(otpResp.message || '6-значный код отправлен на вашу почту.');
+      return;
+    }
+
     cachedChallenge = null;
     cachedPow = null;
 
@@ -238,7 +377,7 @@ form.addEventListener('submit', async (event) => {
     const behavior = behaviorTracker.snapshot();
 
     const payload = {
-      email: emailInput.value.trim(),
+      email: emailVal,
       website: honeypotInput.value,
       challenge: {
         nonce: ch.nonce,
@@ -250,6 +389,13 @@ form.addEventListener('submit', async (event) => {
       geoEnv,
       behavior,
     };
+
+    if (requireEmailOtp && activeOtpId) {
+      payload.emailOtp = {
+        otpId: activeOtpId,
+        code: (otpCodeInput?.value || '').trim(),
+      };
+    }
 
     const res = await fetch('/api/vote', {
       method: 'POST',
@@ -264,13 +410,20 @@ form.addEventListener('submit', async (event) => {
       form.hidden = true;
       resultTitle.textContent = data.message || 'Ваш голос принят';
       successPanel.hidden = false;
+    } else if (data.code === 'wrong_otp_code') {
+      // Allow user to retry entering the 6-digit code with a fresh challenge
+      showFeedbackError(data.message || 'Неверный код подтверждения.');
+      otpCodeInput?.focus();
+      otpCodeInput?.select();
+      fetchChallenge().catch(() => {});
     } else {
       showFeedbackError(data.message || 'Не удалось принять голос. Попробуйте позже.');
+      if (requireEmailOtp) resetOtpStep();
       // Pre-fetch a new challenge in case user retries
       fetchChallenge().catch(() => {});
     }
-  } catch {
-    showFeedbackError('Ошибка соединения с сервером. Попробуйте ещё раз.');
+  } catch (err) {
+    showFeedbackError(err?.message || 'Ошибка соединения с сервером. Попробуйте ещё раз.');
     fetchChallenge().catch(() => {});
   } finally {
     voteBtn.disabled = false;

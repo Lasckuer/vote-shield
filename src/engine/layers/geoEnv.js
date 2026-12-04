@@ -53,7 +53,30 @@ function parsePrimaryLang(headerValue) {
   return first.split('-')[0];
 }
 
-export function runGeoEnvLayer({ req, body, networkContext, settings = {} }) {
+function buildGeoEnvSignature(geoObj, primaryLang) {
+  if (!geoObj || typeof geoObj !== 'object') return null;
+  const tz = typeof geoObj.timezone === 'string' ? geoObj.timezone.trim() : '';
+  const offset = typeof geoObj.timezoneOffset === 'number' && Number.isFinite(geoObj.timezoneOffset) ? geoObj.timezoneOffset : null;
+  const lang =
+    primaryLang ||
+    (Array.isArray(geoObj.languages) && geoObj.languages[0]
+      ? String(geoObj.languages[0]).toLowerCase().split('-')[0]
+      : geoObj.language
+        ? String(geoObj.language).toLowerCase().split('-')[0]
+        : '');
+  if (!tz && offset === null) return null;
+  return `${tz}|${offset ?? ''}|${lang}`;
+}
+
+export async function runGeoEnvLayer({
+  req,
+  body,
+  networkContext,
+  fingerprintContext = null,
+  parsedEmail = null,
+  repo = null,
+  settings = {},
+}) {
   const checks = [];
   let rawScore = 0;
 
@@ -151,9 +174,9 @@ export function runGeoEnvLayer({ req, body, networkContext, settings = {} }) {
     checks.push({
       id: 'locale_coherence',
       title: 'Согласованность языков (HTTP Accept-Language vs браузер)',
-      status: 'pass',
+      status: 'unverified',
       score: 0,
-      detail: 'Недостаточно данных локали для выявления конфликта',
+      detail: 'Не проверено: недостаточно данных локали (отсутствует Accept-Language или navigator.languages)',
       evidence: { acceptLangHeader: acceptLangHeader || null, navLangs },
     });
   }
@@ -190,11 +213,11 @@ export function runGeoEnvLayer({ req, body, networkContext, settings = {} }) {
     checks.push({
       id: 'webrtc_ip_leak',
       title: 'Сверка WebRTC IP с HTTP IP (детект VPN/прокси)',
-      status: 'pass',
+      status: 'unverified',
       score: 0,
       detail: isLoopbackOrPrivate(httpIp)
-        ? `Локальный запуск (${httpIp}), конфликт WebRTC не выявлен`
-        : 'Публичный WebRTC IP скрыт mDNS/браузером (норма для современных браузеров)',
+        ? `Не проверено: локальный адрес (${httpIp}). Включите авто-определение внешнего IP в настройках для сверки WebRTC.`
+        : 'Не проверено: браузер скрыл публичный WebRTC IP (mDNS / политика приватности)',
       evidence: { httpIp, publicRtcIps, localCount: Array.isArray(webrtc.localIps) ? webrtc.localIps.length : 0 },
     });
   }
@@ -259,17 +282,83 @@ export function runGeoEnvLayer({ req, body, networkContext, settings = {} }) {
     checks.push({
       id: 'geo_tz_match',
       title: 'Соответствие GeoIP и часового пояса браузера',
-      status: 'pass',
+      status: 'unverified',
       score: 0,
-      detail: 'Локальный режим без внешнего GeoIP-заголовка (можно включить GeoIP API в настройках)',
-      evidence: { geoCountry: geoCountry || null, clientTimezone: tz || null },
+      detail: isLoopbackOrPrivate(httpIp)
+        ? `Не проверено: локальный адрес (${httpIp}) без внешнего GeoIP (включите авто-определение внешнего IP или GeoIP API в настройках)`
+        : 'Не проверено: нет данных GeoIP (включите GeoIP API в настройках или заголовки прокси)',
+      evidence: { geoCountry: geoCountry || null, clientTimezone: tz || null, httpIp },
     });
+  }
+
+  // 5. Cross-account Geo + Environment + IP/Device linkage check
+  const currentPrimaryLang = navLangs[0] || parsePrimaryLang(acceptLangHeader) || '';
+  const currentGeoSig = buildGeoEnvSignature(geo, currentPrimaryLang);
+
+  if (settings.strictCrossChecks !== false && repo && typeof repo.findRecentVotesWithGeoByIpOrDevice === 'function') {
+    const currentCanonical = parsedEmail?.canonicalEmail || String(body.email || '').trim().toLowerCase();
+    const deviceHash = fingerprintContext?.deviceHash || null;
+    const priorCandidates = await repo.findRecentVotesWithGeoByIpOrDevice({ ip: httpIp, deviceHash });
+
+    const matchedByIpAndGeo = [];
+    const matchedByDeviceAndGeo = [];
+
+    for (const row of priorCandidates) {
+      if (!row.canonical_email || row.canonical_email.toLowerCase() === currentCanonical) continue;
+      let priorGeo = null;
+      try {
+        priorGeo = JSON.parse(row.telemetry_json || '{}')?.geoEnv || null;
+      } catch {
+        priorGeo = null;
+      }
+      const priorSig = buildGeoEnvSignature(priorGeo, null);
+      const geoMatches = Boolean(currentGeoSig && priorSig && currentGeoSig === priorSig);
+      if (!geoMatches) continue;
+
+      if (row.ip === httpIp) {
+        matchedByIpAndGeo.push(row.raw_email || row.canonical_email);
+      } else if (deviceHash && row.device_hash === deviceHash) {
+        matchedByDeviceAndGeo.push(row.raw_email || row.canonical_email);
+      }
+    }
+
+    const uniqIpGeo = [...new Set(matchedByIpAndGeo)];
+    const uniqDevGeo = [...new Set(matchedByDeviceAndGeo)];
+
+    if (uniqIpGeo.length > 0 || uniqDevGeo.length > 0) {
+      const pts = uniqIpGeo.length > 0 ? 35 : 30;
+      rawScore += pts;
+      const sampleEmails = [...new Set([...uniqIpGeo, ...uniqDevGeo])].slice(0, 3).join(', ');
+      const matchKind = uniqIpGeo.length > 0 ? `IP (${httpIp})` : 'устройство (deviceHash)';
+      checks.push({
+        id: 'geo_env_cross_account',
+        title: 'Уникальность связки геолокации и окружения между почтами',
+        status: 'fail',
+        score: pts,
+        detail: `Повторная связка ${matchKind} + гео/окружение (${tz || '?'}, локаль ${currentPrimaryLang || '?'}) уже использовалась для другой почты (${sampleEmails})`,
+        evidence: {
+          httpIp,
+          geoSignature: currentGeoSig,
+          matchedEmailsByIp: uniqIpGeo.slice(0, 5),
+          matchedEmailsByDevice: uniqDevGeo.slice(0, 5),
+        },
+      });
+    } else {
+      checks.push({
+        id: 'geo_env_cross_account',
+        title: 'Уникальность связки геолокации и окружения между почтами',
+        status: 'pass',
+        score: 0,
+        detail: `Уникальная связка IP/устройства и гео-окружения (${tz || 'n/a'}, ${currentPrimaryLang || 'n/a'})`,
+        evidence: { httpIp, geoSignature: currentGeoSig },
+      });
+    }
   }
 
   return {
     id: 'geo_env',
     rawScore: Math.min(100, rawScore),
     checks,
-    context: { timezone: tz || null, geoCountry: geoCountry || null },
+    context: { timezone: tz || null, geoCountry: geoCountry || null, geoSignature: currentGeoSig },
   };
 }

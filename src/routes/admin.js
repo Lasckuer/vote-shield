@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import express from 'express';
 import { LAYERS } from '../config.js';
 import { buildAdminGraphView } from '../engine/graph.js';
-import { extractClientIp } from '../engine/layers/network.js';
+import { clearLocalExternalIpCache, extractClientIp } from '../engine/layers/network.js';
+import { resolveEffectiveSmtpConfig, sendTestSmtpEmail } from '../engine/emailOtp.js';
+import { normalizeEmail } from '../engine/layers/emailGraph.js';
 
 function safePasswordEquals(input, expected) {
   const a = crypto.createHash('sha256').update(String(input || '')).digest();
@@ -10,7 +12,19 @@ function safePasswordEquals(input, expected) {
   return crypto.timingSafeEqual(a, b);
 }
 
-export function createAdminRouter({ repo, adminPassword, autoAdminToken }) {
+function maskSettingsForAdmin(settings, smtpDefaults = {}) {
+  const effSmtp = resolveEffectiveSmtpConfig(settings, smtpDefaults);
+  return {
+    ...settings,
+    smtpPass: '',
+    smtpPassConfigured: Boolean(settings.smtpPass || smtpDefaults.smtpPass),
+    smtpEffectiveConfigured: effSmtp.configured,
+    emailApiKey: '',
+    emailApiKeyConfigured: Boolean(settings.emailApiKey),
+  };
+}
+
+export function createAdminRouter({ repo, adminPassword, autoAdminToken, smtpDefaults = {}, mailTransport = null }) {
   const router = express.Router();
   const loginFailures = new Map(); // ip -> timestamps[]
   const LOGIN_WINDOW_MS = 5 * 60 * 1000;
@@ -180,8 +194,9 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken }) {
   router.get('/settings', requireAdmin, async (req, res, next) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
+      const raw = await repo.getSettings({ bypassCache: true });
       res.json({
-        settings: await repo.getSettings({ bypassCache: true }),
+        settings: maskSettingsForAdmin(raw, smtpDefaults),
         layersMeta: LAYERS,
       });
     } catch (err) {
@@ -221,8 +236,21 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken }) {
         const n = Number(input.rateLimitMaxPerSubnet);
         if (Number.isFinite(n) && n >= 1 && n <= 500) sanitized.rateLimitMaxPerSubnet = Math.round(n);
       }
+      if (typeof input.strictCrossChecks === 'boolean') {
+        sanitized.strictCrossChecks = input.strictCrossChecks;
+      }
+      if (typeof input.autoDetectLocalExternalIp === 'boolean') {
+        sanitized.autoDetectLocalExternalIp = input.autoDetectLocalExternalIp;
+        clearLocalExternalIpCache();
+      }
       if (typeof input.enableDnsMxCheck === 'boolean') {
         sanitized.enableDnsMxCheck = input.enableDnsMxCheck;
+      }
+      if (typeof input.strictEmailDns === 'boolean') {
+        sanitized.strictEmailDns = input.strictEmailDns;
+      }
+      if (typeof input.enableEmailQualityCheck === 'boolean') {
+        sanitized.enableEmailQualityCheck = input.enableEmailQualityCheck;
       }
       if (typeof input.trustProxyHeaders === 'boolean') {
         sanitized.trustProxyHeaders = input.trustProxyHeaders;
@@ -232,6 +260,47 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken }) {
       }
       if (typeof input.geoApiKey === 'string') {
         sanitized.geoApiKey = input.geoApiKey.trim().slice(0, 200);
+      }
+      if (['none', 'abstract', 'kickbox', 'zerobounce', 'custom'].includes(input.emailApiProvider)) {
+        sanitized.emailApiProvider = input.emailApiProvider;
+      }
+      if (input.clearEmailApiKey === true) {
+        sanitized.emailApiKey = '';
+      } else if (typeof input.emailApiKey === 'string' && input.emailApiKey.trim()) {
+        sanitized.emailApiKey = input.emailApiKey.trim().slice(0, 250);
+      }
+      if (typeof input.emailApiCustomUrl === 'string') {
+        const u = input.emailApiCustomUrl.trim().slice(0, 300);
+        if (!u || /^https?:\/\//i.test(u)) {
+          sanitized.emailApiCustomUrl = u;
+        }
+      }
+      if (typeof input.requireEmailOtp === 'boolean') {
+        sanitized.requireEmailOtp = input.requireEmailOtp;
+      }
+      if (['smtp', 'dev_log'].includes(input.smtpMode)) {
+        sanitized.smtpMode = input.smtpMode;
+      }
+      if (typeof input.smtpHost === 'string') {
+        sanitized.smtpHost = input.smtpHost.trim().slice(0, 200);
+      }
+      if (input.smtpPort !== undefined) {
+        const p = Number(input.smtpPort);
+        if (Number.isInteger(p) && p >= 1 && p <= 65535) sanitized.smtpPort = p;
+      }
+      if (typeof input.smtpSecure === 'boolean') {
+        sanitized.smtpSecure = input.smtpSecure;
+      }
+      if (typeof input.smtpUser === 'string') {
+        sanitized.smtpUser = input.smtpUser.trim().slice(0, 200);
+      }
+      if (input.clearSmtpPass === true) {
+        sanitized.smtpPass = '';
+      } else if (typeof input.smtpPass === 'string' && input.smtpPass.length > 0) {
+        sanitized.smtpPass = input.smtpPass.slice(0, 300);
+      }
+      if (typeof input.smtpFrom === 'string') {
+        sanitized.smtpFrom = input.smtpFrom.trim().slice(0, 200);
       }
       if (input.layers && typeof input.layers === 'object') {
         sanitized.layers = {};
@@ -247,12 +316,59 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken }) {
         }
       }
 
-      const updated = await repo.saveSettings(sanitized);
+      let updated = await repo.saveSettings(sanitized);
       if (updated.flagThreshold >= updated.riskThreshold) {
-        const clamped = await repo.saveSettings({ flagThreshold: Math.max(5, updated.riskThreshold - 5) });
-        return res.json({ ok: true, settings: clamped });
+        updated = await repo.saveSettings({ flagThreshold: Math.max(5, updated.riskThreshold - 5) });
       }
-      return res.json({ ok: true, settings: updated });
+      return res.json({ ok: true, settings: maskSettingsForAdmin(updated, smtpDefaults) });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  router.post('/smtp/test', requireAdmin, async (req, res, next) => {
+    try {
+      const to = typeof req.body?.to === 'string' ? req.body.to.trim() : '';
+      const parsed = normalizeEmail(to);
+      if (!parsed.valid) {
+        return res.status(400).json({ ok: false, error: 'Укажите корректный email получателя для тестового письма.' });
+      }
+      const settings = await repo.getSettings({ bypassCache: true });
+      try {
+        const result = await sendTestSmtpEmail({
+          to: parsed.rawEmail,
+          settings,
+          smtpDefaults,
+          mailTransport,
+        });
+        return res.json({
+          ok: true,
+          mode: result.mode,
+          message:
+            result.mode === 'dev_log'
+              ? `Локальный режим (dev_log): тестовое сообщение для ${parsed.rawEmail} записано в журнал сервера.`
+              : `Тестовое письмо успешно отправлено на ${parsed.rawEmail}!`,
+        });
+      } catch (err) {
+        return res.status(400).json({
+          ok: false,
+          error: `Ошибка SMTP: ${err?.message || 'не удалось подключиться к серверу'}`,
+        });
+      }
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  router.get('/dev-otps', requireAdmin, async (req, res, next) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const settings = await repo.getSettings();
+      if (settings.smtpMode !== 'dev_log' || typeof repo.listRecentDevOtps !== 'function') {
+        return res.json({ enabled: false, items: [] });
+      }
+      const items = await repo.listRecentDevOtps(10);
+      return res.json({ enabled: true, items });
     } catch (err) {
       return next(err);
     }

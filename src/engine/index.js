@@ -4,7 +4,7 @@ import { runFingerprintLayer } from './layers/fingerprint.js';
 import { runStorageLayer } from './layers/storage.js';
 import { runGeoEnvLayer } from './layers/geoEnv.js';
 import { runBehaviorLayer } from './layers/behavior.js';
-import { runEmailGraphLayer } from './layers/emailGraph.js';
+import { normalizeEmail, runEmailGraphLayer } from './layers/emailGraph.js';
 import { recordGraphForVote } from './graph.js';
 
 function finalizeLayerResult(result, layerSettings) {
@@ -25,6 +25,7 @@ function finalizeLayerResult(result, layerSettings) {
       failedChecks: 0,
       warnChecks: 0,
       passedChecks: 0,
+      unverifiedChecks: 0,
       checks: result.checks.map((c) => ({ ...c, status: 'skipped', score: 0 })),
     };
   }
@@ -32,11 +33,13 @@ function finalizeLayerResult(result, layerSettings) {
   const failedChecks = result.checks.filter((c) => c.status === 'fail').length;
   const warnChecks = result.checks.filter((c) => c.status === 'warn').length;
   const passedChecks = result.checks.filter((c) => c.status === 'pass').length;
+  const unverifiedChecks = result.checks.filter((c) => c.status === 'unverified').length;
   const weightedScore = Math.round(result.rawScore * weight * 10) / 10;
 
   let status = 'passed';
   if (failedChecks > 0 || weightedScore >= 25) status = 'failed';
   else if (warnChecks > 0 || weightedScore > 0) status = 'warn';
+  else if (passedChecks === 0 && unverifiedChecks > 0) status = 'unverified';
 
   return {
     id: result.id,
@@ -50,6 +53,7 @@ function finalizeLayerResult(result, layerSettings) {
     failedChecks,
     warnChecks,
     passedChecks,
+    unverifiedChecks,
     checks: result.checks,
   };
 }
@@ -61,27 +65,42 @@ export async function evaluateVoteAttempt({
   settings,
   secretKey,
   dnsResolver,
+  fetchFn = globalThis.fetch,
   issuedCookieId = null,
+  emailOtpResult = null,
 }) {
   const layerCfg = settings.layers || {};
+  const parsedEmail = normalizeEmail(body.email);
 
   // Execute independent layers in parallel (preserving inter-layer context for geoEnv & emailGraph)
   const [networkRaw, fingerprintRaw, storageRaw] = await Promise.all([
-    runNetworkLayer({ req, body, repo, settings, secretKey }),
+    runNetworkLayer({ req, body, repo, settings, secretKey, parsedEmail, fetchFn }),
     runFingerprintLayer({ body, req, repo }),
     runStorageLayer({ req, body, repo, secretKey, issuedCookieId }),
   ]);
-  const geoEnvRaw = runGeoEnvLayer({ req, body, networkContext: networkRaw.context, settings });
+  const [geoEnvRaw, emailGraphRaw] = await Promise.all([
+    runGeoEnvLayer({
+      req,
+      body,
+      networkContext: networkRaw.context,
+      fingerprintContext: fingerprintRaw.context,
+      parsedEmail,
+      repo,
+      settings,
+    }),
+    runEmailGraphLayer({
+      body,
+      repo,
+      settings,
+      networkContext: networkRaw.context,
+      fingerprintContext: fingerprintRaw.context,
+      storageContext: storageRaw.context,
+      dnsResolver,
+      fetchFn,
+      emailOtpResult,
+    }),
+  ]);
   const behaviorRaw = runBehaviorLayer({ body });
-  const emailGraphRaw = await runEmailGraphLayer({
-    body,
-    repo,
-    settings,
-    networkContext: networkRaw.context,
-    fingerprintContext: fingerprintRaw.context,
-    storageContext: storageRaw.context,
-    dnsResolver,
-  });
 
   const rawLayers = [networkRaw, fingerprintRaw, storageRaw, geoEnvRaw, behaviorRaw, emailGraphRaw];
   const layerResults = rawLayers.map((r) => finalizeLayerResult(r, layerCfg[r.id]));
@@ -133,15 +152,15 @@ export async function evaluateVoteAttempt({
   const failedLayers = layerResults.filter((l) => l.status === 'failed').length;
 
   const nowMs = Date.now();
-  const parsedEmail = emailGraphRaw.context.parsed;
+  const finalParsedEmail = emailGraphRaw.context.parsed;
 
   const voteRecord = {
     createdAt: new Date(nowMs).toISOString(),
     createdAtMs: nowMs,
-    rawEmail: parsedEmail.rawEmail || String(body.email || ''),
-    canonicalEmail: parsedEmail.canonicalEmail || String(body.email || '').toLowerCase(),
-    emailDomain: parsedEmail.domain || '',
-    emailPrefixPattern: parsedEmail.prefixPattern || null,
+    rawEmail: finalParsedEmail.rawEmail || String(body.email || ''),
+    canonicalEmail: finalParsedEmail.canonicalEmail || String(body.email || '').toLowerCase(),
+    emailDomain: finalParsedEmail.domain || '',
+    emailPrefixPattern: finalParsedEmail.prefixPattern || null,
     ip: networkRaw.context.ip,
     subnet: networkRaw.context.subnet,
     deviceHash: fingerprintRaw.context.deviceHash,

@@ -12,7 +12,8 @@
   "dependencies": {
     "@supabase/supabase-js": "^2.120.0",
     "cookie-parser": "^1.4.7",
-    "express": "^5.1.0"
+    "express": "^5.1.0",
+    "nodemailer": "^10.6.3"
   },
   "devDependencies": {
     "electron": "^35.1.5"

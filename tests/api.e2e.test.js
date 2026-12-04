@@ -352,3 +352,184 @@ test('Client pure-JS sha256Fallback matches Node crypto.createHash(sha256) acros
     assert.equal(sha256Fallback(s), expected, `Mismatch for input length ${s.length}`);
   }
 });
+
+test('E2E 6-digit Email OTP flow, SMTP settings masking, test-email, wrong-code retry, replay & bypass blocking', async () => {
+  const sentEmails = [];
+  const mockMailTransport = {
+    sendMail: async (mail) => {
+      sentEmails.push(mail);
+      return { messageId: `mock-${sentEmails.length}` };
+    },
+  };
+
+  const srv = await startServer({
+    port: 0,
+    dbPath: ':memory:',
+    adminPassword: 'otp-admin-password',
+    dnsResolver: mockDnsOk,
+    mailTransport: mockMailTransport,
+  });
+
+  try {
+    // 1. Admin login & configure SMTP + requireEmailOtp
+    const loginRes = await fetch(`${srv.url}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'otp-admin-password' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const adminCookie = extractCookieHeader(loginRes);
+
+    const saveRes = await fetch(`${srv.url}/api/admin/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        powDifficulty: 2,
+        requireEmailOtp: true,
+        smtpMode: 'smtp',
+        smtpHost: 'smtp.example.org',
+        smtpPort: 587,
+        smtpUser: 'noreply@example.org',
+        smtpPass: 'super-secret-smtp-pass',
+        smtpFrom: 'VoteShield <noreply@example.org>',
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const saveData = await saveRes.json();
+    // Secret password must NEVER be echoed back in API responses
+    assert.equal(saveData.settings.smtpPass, '');
+    assert.equal(saveData.settings.smtpPassConfigured, true);
+
+    // Updating another field without smtpPass must preserve stored password
+    const save2 = await (
+      await fetch(`${srv.url}/api/admin/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ smtpPass: '', rateLimitMaxPerIp: 4 }),
+      })
+    ).json();
+    assert.equal(save2.settings.smtpPassConfigured, true);
+    const storedRaw = await srv.repo.getSettings();
+    assert.equal(storedRaw.smtpPass, 'super-secret-smtp-pass');
+
+    // 2. Test SMTP endpoint works
+    const smtpTestRes = await fetch(`${srv.url}/api/admin/smtp/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ to: 'admin.verify@example.org' }),
+    });
+    assert.equal(smtpTestRes.status, 200);
+    assert.equal(sentEmails.length, 1);
+
+    // 3. Challenge reports requireEmailOtp: true
+    const chRes = await fetch(`${srv.url}/api/challenge`, {
+      headers: { ...BROWSER_HEADERS, 'X-Forwarded-For': '198.18.90.1' },
+    });
+    const voteCookie = extractCookieHeader(chRes);
+    const ch = await chRes.json();
+    assert.equal(ch.requireEmailOtp, true);
+
+    // 4. OTP request rejects disposable & random junk emails BEFORE sending mail
+    const dispOtp = await fetch(`${srv.url}/api/email-otp/request`, {
+      method: 'POST',
+      headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/json', 'X-Forwarded-For': '198.18.90.1' },
+      body: JSON.stringify({ email: 'throwaway@mailinator.com' }),
+    });
+    assert.equal(dispOtp.status, 400);
+
+    const junkOtp = await fetch(`${srv.url}/api/email-otp/request`, {
+      method: 'POST',
+      headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/json', 'X-Forwarded-For': '198.18.90.1' },
+      body: JSON.stringify({ email: 'asdfghjkl@gmail.com' }),
+    });
+    assert.equal(junkOtp.status, 400);
+    assert.equal(sentEmails.length, 1); // no email sent for junk/disposable!
+
+    // 5. Valid email OTP request sends 6-digit code and does not expose code in HTTP JSON
+    const reqOtpRes = await fetch(`${srv.url}/api/email-otp/request`, {
+      method: 'POST',
+      headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/json', Cookie: voteCookie, 'X-Forwarded-For': '198.18.90.1' },
+      body: JSON.stringify({ email: 'anna.petrova@example.org' }),
+    });
+    assert.equal(reqOtpRes.status, 200);
+    const otpResp = await reqOtpRes.json();
+    assert.equal(otpResp.ok, true);
+    assert.ok(otpResp.otpId);
+    assert.equal(sentEmails.length, 2);
+    const codeMatch = sentEmails[1].text.match(/\b(\d{6})\b/);
+    assert.ok(codeMatch, 'Expected 6-digit code in outgoing email');
+    const code = codeMatch[1];
+    assert.ok(!JSON.stringify(otpResp).includes(code), 'OTP code must never leak in public HTTP response');
+
+    // Immediate resend triggers 429 cooldown
+    const cooldownRes = await fetch(`${srv.url}/api/email-otp/request`, {
+      method: 'POST',
+      headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/json', 'X-Forwarded-For': '198.18.90.1' },
+      body: JSON.stringify({ email: 'anna.petrova@example.org' }),
+    });
+    assert.equal(cooldownRes.status, 429);
+
+    // 6. Wrong 6-digit code returns HTTP 400 with remainingAttempts so human can correct typo
+    const wrongCode = code === '000000' ? '111111' : '000000';
+    const wrongVoteRes = await fetch(`${srv.url}/api/vote`, {
+      method: 'POST',
+      headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/json', Cookie: voteCookie, 'X-Forwarded-For': '198.18.90.1' },
+      body: JSON.stringify(
+        makeHumanPayload(ch, {
+          email: 'anna.petrova@example.org',
+          emailOtp: { otpId: otpResp.otpId, code: wrongCode },
+        })
+      ),
+    });
+    assert.equal(wrongVoteRes.status, 400);
+    const wrongVoteData = await wrongVoteRes.json();
+    assert.equal(wrongVoteData.code, 'wrong_otp_code');
+    assert.equal(wrongVoteData.remainingAttempts, 4);
+
+    // 7. Valid 6-digit code succeeds with verdict='accepted' and email_otp='pass'
+    const validVoteRes = await fetch(`${srv.url}/api/vote`, {
+      method: 'POST',
+      headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/json', Cookie: voteCookie, 'X-Forwarded-For': '198.18.90.1' },
+      body: JSON.stringify(
+        makeHumanPayload(ch, {
+          email: 'anna.petrova@example.org',
+          emailOtp: { otpId: otpResp.otpId, code },
+        })
+      ),
+    });
+    assert.equal(validVoteRes.status, 200);
+
+    // 8. Bypass attempt without emailOtp is blocked by Layer 6 email_otp (+70)
+    const chBypassRes = await fetch(`${srv.url}/api/challenge`, {
+      headers: { ...BROWSER_HEADERS, 'X-Forwarded-For': '198.18.90.2' },
+    });
+    const bypassCookie = extractCookieHeader(chBypassRes);
+    const chBypass = await chBypassRes.json();
+    await fetch(`${srv.url}/api/vote`, {
+      method: 'POST',
+      headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/json', Cookie: bypassCookie, 'X-Forwarded-For': '198.18.90.2' },
+      body: JSON.stringify(makeHumanPayload(chBypass, { email: 'bypass.attempt@example.org' })),
+    });
+
+    const attempts = await (await fetch(`${srv.url}/api/admin/attempts`, { headers: { Cookie: adminCookie } })).json();
+    const okRow = attempts.items.find((i) => i.rawEmail === 'anna.petrova@example.org');
+    const bypassRow = attempts.items.find((i) => i.rawEmail === 'bypass.attempt@example.org');
+    assert.equal(okRow.verdict, 'accepted');
+    assert.equal(
+      okRow.layerResults.find((l) => l.id === 'email_graph').checks.find((c) => c.id === 'email_otp').status,
+      'pass'
+    );
+    assert.equal(bypassRow.verdict, 'silent_blocked');
+    assert.equal(
+      bypassRow.layerResults.find((l) => l.id === 'email_graph').checks.find((c) => c.id === 'email_otp').status,
+      'fail'
+    );
+
+    // 9. Unauthenticated dev-otps endpoint returns 401
+    const unauthDevOtp = await fetch(`${srv.url}/api/admin/dev-otps`);
+    assert.equal(unauthDevOtp.status, 401);
+  } finally {
+    await new Promise((resolve) => srv.server.close(resolve));
+    await srv.repo.close();
+  }
+});

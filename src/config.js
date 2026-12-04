@@ -40,7 +40,7 @@ export const LAYERS = [
     id: 'email_graph',
     title: 'Почта и граф связей',
     shortTitle: 'Почта и граф',
-    description: 'Нормализация алиасов, одноразовые домены, MX/DNS, паттерны и кластеры связей',
+    description: 'Проверка реальности почты, 6-значный OTP-код, SPF/DMARC/MX, одноразовые домены и граф связей',
   },
 ];
 
@@ -54,10 +54,25 @@ export const DEFAULT_SETTINGS = {
   rateLimitWindowSec: 60,
   rateLimitMaxPerIp: 3,
   rateLimitMaxPerSubnet: 6,
+  strictCrossChecks: true, // fail Layer 1 & Layer 4 when another email reuses same IP or IP/device+geo/env
+  autoDetectLocalExternalIp: false, // on localhost, optionally resolve public IP + GeoIP for local testing
   enableDnsMxCheck: true,
+  strictEmailDns: false, // reject domains lacking MX (no A-record fallback) or lacking both SPF and DMARC
+  enableEmailQualityCheck: true, // detect random/gibberish/junk/typosquat emails
   trustProxyHeaders: true,
   geoApiProvider: 'none', // 'none' | 'ip-api' | 'ipinfo'
   geoApiKey: '',
+  emailApiProvider: 'none', // 'none' | 'abstract' | 'kickbox' | 'zerobounce' | 'custom'
+  emailApiKey: '',
+  emailApiCustomUrl: '',
+  requireEmailOtp: false, // require 6-digit verification code sent to email
+  smtpMode: 'smtp', // 'smtp' | 'dev_log'
+  smtpHost: '',
+  smtpPort: 587,
+  smtpSecure: false,
+  smtpUser: '',
+  smtpPass: '',
+  smtpFrom: '',
   layers: {
     network: { enabled: true, weight: 1.0 },
     fingerprint: { enabled: true, weight: 1.0 },
@@ -91,5 +106,13 @@ export function getEnvConfig(overrides = {}) {
       process.env.SECRET_KEY ??
       crypto.createHash('sha256').update('vote-shield-local-secret-v1').digest('hex'),
     autoAdminToken: overrides.autoAdminToken ?? process.env.VOTESHIELD_DESKTOP_TOKEN ?? '',
+    smtpDefaults: {
+      smtpHost: String(overrides.smtpHost ?? process.env.SMTP_HOST ?? '').trim(),
+      smtpPort: Number(overrides.smtpPort ?? process.env.SMTP_PORT ?? 587) || 587,
+      smtpSecure: String(overrides.smtpSecure ?? process.env.SMTP_SECURE ?? 'false').toLowerCase() === 'true',
+      smtpUser: String(overrides.smtpUser ?? process.env.SMTP_USER ?? '').trim(),
+      smtpPass: String(overrides.smtpPass ?? process.env.SMTP_PASS ?? ''),
+      smtpFrom: String(overrides.smtpFrom ?? process.env.SMTP_FROM ?? '').trim(),
+    },
   };
 }

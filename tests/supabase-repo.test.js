@@ -15,6 +15,7 @@ function createMockSupabaseClient() {
     graph_nodes: [],
     graph_edges: [],
     admin_sessions: [],
+    email_otps: [],
   };
   const seq = { votes: 0, graph_edges: 0 };
 
@@ -433,6 +434,23 @@ test('Supabase repository adapter works end-to-end with Express API, graph, sear
       headers: { Cookie: adminCookie },
     });
     assert.equal(resetRes.status, 200);
+
+    // 6. Email OTP storage methods work through Supabase adapter
+    await repo.insertEmailOtp({
+      id: 'otp_supa_1',
+      canonicalEmail: 'supa.otp@example.com',
+      rawEmail: 'supa.otp@example.com',
+      codeHash: 'hash123',
+      devCode: '654321',
+      ip: '198.18.42.99',
+      createdAtMs: Date.now(),
+      expiresAtMs: Date.now() + 60_000,
+    });
+    const fetchedOtp = await repo.getEmailOtpById('otp_supa_1');
+    assert.equal(fetchedOtp.canonical_email, 'supa.otp@example.com');
+    assert.equal(await repo.incrementEmailOtpAttempts('otp_supa_1'), 1);
+    assert.equal(await repo.consumeEmailOtp('otp_supa_1'), true);
+    assert.equal(await repo.consumeEmailOtp('otp_supa_1'), false);
 
     const afterReset = await (await fetch(`${srv.url}/api/admin/attempts`, { headers: { Cookie: adminCookie } })).json();
     assert.equal(afterReset.total, 0);

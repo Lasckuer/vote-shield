@@ -87,13 +87,25 @@ export function createApp(overrides = {}) {
       });
     });
   } else {
-    app.use('/api', createVoteRouter({ repo, secretKey: cfg.secretKey, dnsResolver: overrides.dnsResolver }));
+    app.use(
+      '/api',
+      createVoteRouter({
+        repo,
+        secretKey: cfg.secretKey,
+        dnsResolver: overrides.dnsResolver,
+        smtpDefaults: cfg.smtpDefaults,
+        mailTransport: overrides.mailTransport || null,
+        fetchFn: overrides.fetchFn || globalThis.fetch,
+      })
+    );
     app.use(
       '/api/admin',
       createAdminRouter({
         repo,
         adminPassword: cfg.adminPassword,
         autoAdminToken: cfg.autoAdminToken,
+        smtpDefaults: cfg.smtpDefaults,
+        mailTransport: overrides.mailTransport || null,
       })
     );
   }

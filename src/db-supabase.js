@@ -258,6 +258,130 @@ export function createSupabaseRepo({ supabaseUrl, supabaseKey, client } = {}) {
       return data || [];
     },
 
+    async findRecentVotesWithGeoByIpOrDevice({ ip, deviceHash }) {
+      const conds = [];
+      if (ip) conds.push(`ip.eq.${quotePostgrest(ip)}`);
+      if (deviceHash) conds.push(`device_hash.eq.${quotePostgrest(deviceHash)}`);
+      if (conds.length === 0) return [];
+      const { data } = unwrap(
+        await supabase
+          .from('votes')
+          .select('id, raw_email, canonical_email, ip, device_hash, telemetry_json, verdict, created_at')
+          .or(conds.join(','))
+          .order('id', { ascending: false })
+          .limit(30),
+        'findRecentVotesWithGeoByIpOrDevice'
+      );
+      return data || [];
+    },
+
+    async insertEmailOtp({ id, canonicalEmail, rawEmail, codeHash, devCode = null, ip, createdAtMs, expiresAtMs }) {
+      unwrap(
+        await supabase.from('email_otps').insert({
+          id,
+          canonical_email: canonicalEmail,
+          raw_email: rawEmail,
+          code_hash: codeHash,
+          dev_code: devCode,
+          ip,
+          attempts: 0,
+          created_at_ms: createdAtMs,
+          expires_at_ms: expiresAtMs,
+          verified_at_ms: null,
+          consumed_at_ms: null,
+        }),
+        'insertEmailOtp'
+      );
+    },
+
+    async getEmailOtpById(id) {
+      if (!id) return null;
+      const { data } = unwrap(
+        await supabase.from('email_otps').select('*').eq('id', id).maybeSingle(),
+        'getEmailOtpById'
+      );
+      if (!data) return null;
+      return {
+        ...data,
+        attempts: Number(data.attempts || 0),
+        created_at_ms: Number(data.created_at_ms),
+        expires_at_ms: Number(data.expires_at_ms),
+        verified_at_ms: data.verified_at_ms == null ? null : Number(data.verified_at_ms),
+        consumed_at_ms: data.consumed_at_ms == null ? null : Number(data.consumed_at_ms),
+      };
+    },
+
+    async incrementEmailOtpAttempts(id) {
+      const current = await this.getEmailOtpById(id);
+      if (!current) return 0;
+      const next = current.attempts + 1;
+      unwrap(
+        await supabase.from('email_otps').update({ attempts: next }).eq('id', id),
+        'incrementEmailOtpAttempts'
+      );
+      return next;
+    },
+
+    async consumeEmailOtp(id, nowMs = Date.now()) {
+      const { data } = unwrap(
+        await supabase
+          .from('email_otps')
+          .update({ verified_at_ms: nowMs, consumed_at_ms: nowMs })
+          .eq('id', id)
+          .is('consumed_at_ms', null)
+          .select('id'),
+        'consumeEmailOtp'
+      );
+      return Array.isArray(data) && data.length > 0;
+    },
+
+    async countRecentEmailOtps({ canonicalEmail, ip, sinceMs }) {
+      const [emailRes, ipRes] = await Promise.all([
+        canonicalEmail
+          ? supabase
+              .from('email_otps')
+              .select('created_at_ms')
+              .eq('canonical_email', canonicalEmail)
+              .gte('created_at_ms', sinceMs)
+              .order('created_at_ms', { ascending: false })
+              .limit(50)
+          : Promise.resolve({ data: [], error: null }),
+        ip
+          ? supabase
+              .from('email_otps')
+              .select('id', { count: 'exact', head: true })
+              .eq('ip', ip)
+              .gte('created_at_ms', sinceMs)
+          : Promise.resolve({ count: 0, error: null }),
+      ]);
+      const emailRows = unwrap(emailRes, 'countRecentEmailOtps.email').data || [];
+      const ipCount = unwrap(ipRes, 'countRecentEmailOtps.ip').count || 0;
+      return {
+        byEmail: emailRows.length,
+        byIp: Number(ipCount),
+        latestEmailAtMs: emailRows[0]?.created_at_ms ? Number(emailRows[0].created_at_ms) : null,
+      };
+    },
+
+    async listRecentDevOtps(limit = 10) {
+      const now = Date.now();
+      const { data } = unwrap(
+        await supabase
+          .from('email_otps')
+          .select('id, raw_email, canonical_email, dev_code, created_at_ms, expires_at_ms, consumed_at_ms')
+          .gte('expires_at_ms', now - 60_000)
+          .order('created_at_ms', { ascending: false })
+          .limit(limit),
+        'listRecentDevOtps'
+      );
+      return (data || []).filter((r) => r.dev_code);
+    },
+
+    async pruneEmailOtps() {
+      const cutoff = Date.now() - 30 * 60 * 1000;
+      unwrap(await supabase.from('email_otps').delete().lt('expires_at_ms', cutoff), 'pruneEmailOtps');
+    },
+
     async insertVote(vote) {
       const { data } = unwrap(
         await supabase
@@ -462,6 +586,10 @@ export function createSupabaseRepo({ supabaseUrl, supabaseKey, client } = {}) {
       unwrap(await supabase.from('graph_nodes').delete().neq('id', ''), 'resetAllVoteData.graph_nodes');
       unwrap(await supabase.from('votes').delete().gte('id', 0), 'resetAllVoteData.votes');
       unwrap(await supabase.from('challenges').delete().neq('nonce', ''), 'resetAllVoteData.challenges');
+      const otpDel = await supabase.from('email_otps').delete().neq('id', '');
+      if (otpDel?.error && !/does not exist|Could not find the table/i.test(String(otpDel.error.message || ''))) {
+        unwrap(otpDel, 'resetAllVoteData.email_otps');
+      }
     },
   };
 }

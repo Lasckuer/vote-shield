@@ -1,6 +1,8 @@
 import dns from 'node:dns/promises';
 import { isDisposableDomain } from '../../data/disposable-domains.js';
 import { analyzeGraphCluster, extractGraphEntities } from '../graph.js';
+import { analyzeEmailQuality } from '../emailQuality.js';
+import { verifyEmailExternalApi } from '../emailVerifyApi.js';
 
 const EMAIL_REGEX = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
 
@@ -123,11 +125,12 @@ export function normalizeEmail(rawEmail) {
   };
 }
 
-async function checkDomainMx(domain, { dnsResolver } = {}) {
+export async function checkDomainMx(domain, { dnsResolver, checkAuthTxt = true } = {}) {
   const useCache = !dnsResolver;
+  const cacheKey = `${domain}|${checkAuthTxt ? 'auth' : 'mx'}`;
   const now = Date.now();
   if (useCache) {
-    const cached = mxCache.get(domain);
+    const cached = mxCache.get(cacheKey);
     if (cached && cached.expiresAt > now) {
       return cached.result;
     }
@@ -135,6 +138,11 @@ async function checkDomainMx(domain, { dnsResolver } = {}) {
 
   const resolveMx = dnsResolver?.resolveMx || ((d) => dns.resolveMx(d));
   const resolve4 = dnsResolver?.resolve4 || ((d) => dns.resolve4(d));
+  const resolveTxt = dnsResolver
+    ? typeof dnsResolver.resolveTxt === 'function'
+      ? dnsResolver.resolveTxt
+      : null
+    : (d) => dns.resolveTxt(d);
 
   const withTimeout = (promise, ms = 1500) =>
     Promise.race([
@@ -158,29 +166,75 @@ async function checkDomainMx(domain, { dnsResolver } = {}) {
     }
   };
 
-  let result;
-  try {
-    const records = await withTimeout(resolveMx(domain));
-    if (Array.isArray(records) && records.length > 0) {
-      const sorted = [...records].sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
-      result = { status: 'valid_mx', records: sorted.slice(0, 3).map((r) => r.exchange) };
-    } else {
-      result = await tryAFallback('NO_MX');
+  const lookupTxtSafe = async (host) => {
+    if (!resolveTxt) return { status: 'unverified', records: [] };
+    try {
+      const raw = await withTimeout(resolveTxt(host), 1500);
+      const flat = (Array.isArray(raw) ? raw : []).map((chunks) =>
+        Array.isArray(chunks) ? chunks.join('') : String(chunks || '')
+      );
+      return { status: 'ok', records: flat };
+    } catch (err) {
+      const code = err?.code || '';
+      if (code === 'ENODATA' || code === 'ENOTFOUND' || code === 'NXDOMAIN') {
+        return { status: 'missing', records: [], code };
+      }
+      return { status: 'unavailable', records: [], code };
     }
-  } catch (err) {
-    const code = err?.code || '';
-    if (code === 'ENODATA' || code === 'ENOTFOUND' || code === 'NXDOMAIN') {
-      // RFC 5321 fallback: check A record if no MX record
-      result = await tryAFallback(code);
-    } else {
-      result = { status: 'dns_unavailable', code };
+  };
+
+  const mxPromise = (async () => {
+    try {
+      const records = await withTimeout(resolveMx(domain));
+      if (Array.isArray(records) && records.length > 0) {
+        // RFC 7505 Null MX: single record with exchange "." or "" explicitly states domain accepts NO mail
+        const validRecords = records.filter((r) => {
+          const ex = String(r?.exchange || '').trim();
+          return ex.length > 0 && ex !== '.';
+        });
+        if (validRecords.length === 0) {
+          return { status: 'null_mx', code: 'NULL_MX', records: [] };
+        }
+        const sorted = [...validRecords].sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
+        return { status: 'valid_mx', records: sorted.slice(0, 3).map((r) => r.exchange) };
+      }
+      return tryAFallback('NO_MX');
+    } catch (err) {
+      const code = err?.code || '';
+      if (code === 'ENODATA' || code === 'ENOTFOUND' || code === 'NXDOMAIN') {
+        return tryAFallback(code);
+      }
+      return { status: 'dns_unavailable', code };
     }
-  }
+  })();
+
+  const [mxRes, spfTxt, dmarcTxt] = await Promise.all([
+    mxPromise,
+    checkAuthTxt && resolveTxt ? lookupTxtSafe(domain) : Promise.resolve({ status: 'unverified', records: [] }),
+    checkAuthTxt && resolveTxt ? lookupTxtSafe(`_dmarc.${domain}`) : Promise.resolve({ status: 'unverified', records: [] }),
+  ]);
+
+  const spfRecord = spfTxt.records.find((r) => /^v=spf1\b/i.test(r.trim())) || null;
+  const dmarcRecord = dmarcTxt.records.find((r) => /^v=DMARC1\b/i.test(r.trim())) || null;
+  const spfRejectAll = Boolean(spfRecord && /^v=spf1\s+-all$/i.test(spfRecord.trim()));
+
+  const result = {
+    ...mxRes,
+    auth: {
+      checked: Boolean(checkAuthTxt && resolveTxt),
+      unavailable: spfTxt.status === 'unavailable' && dmarcTxt.status === 'unavailable',
+      hasSpf: Boolean(spfRecord),
+      spfRejectAll,
+      spfRecord: spfRecord ? spfRecord.slice(0, 140) : null,
+      hasDmarc: Boolean(dmarcRecord),
+      dmarcRecord: dmarcRecord ? dmarcRecord.slice(0, 140) : null,
+    },
+  };
 
   // Do not cache transient DNS outages
   if (useCache && result.status !== 'dns_unavailable') {
     if (mxCache.size > 2000) mxCache.clear();
-    mxCache.set(domain, { result, expiresAt: now + 10 * 60 * 1000 });
+    mxCache.set(cacheKey, { result, expiresAt: now + 10 * 60 * 1000 });
   }
   return result;
 }
@@ -193,6 +247,8 @@ export async function runEmailGraphLayer({
   fingerprintContext,
   storageContext,
   dnsResolver,
+  fetchFn = globalThis.fetch,
+  emailOtpResult = null,
 }) {
   const checks = [];
   let rawScore = 0;
@@ -234,6 +290,40 @@ export async function runEmailGraphLayer({
   });
   if (parsed.hadAliasTrick) rawScore += 10;
 
+  // 1b. Random / gibberish / junk / typosquat email detector
+  if (settings.enableEmailQualityCheck !== false) {
+    const quality = analyzeEmailQuality(parsed);
+    if (quality.status === 'fail' || quality.status === 'warn') {
+      rawScore += quality.score;
+      checks.push({
+        id: 'email_authenticity',
+        title: 'Проверка реальности адреса (детектор рандомных/мусорных почт)',
+        status: quality.status,
+        score: quality.score,
+        detail: `Подозрительный или случайный адрес: ${quality.reasons.join('; ')}`,
+        evidence: { reasons: quality.reasons, localPart: parsed.localPart, domain: parsed.domain },
+      });
+    } else {
+      checks.push({
+        id: 'email_authenticity',
+        title: 'Проверка реальности адреса (детектор рандомных/мусорных почт)',
+        status: 'pass',
+        score: 0,
+        detail: `Имя и домен почты выглядят реалистично (${parsed.rawEmail})`,
+        evidence: { localPart: parsed.localPart, domain: parsed.domain },
+      });
+    }
+  } else {
+    checks.push({
+      id: 'email_authenticity',
+      title: 'Проверка реальности адреса (детектор рандомных/мусорных почт)',
+      status: 'unverified',
+      score: 0,
+      detail: 'Детектор рандомных/мусорных почт отключён в настройках',
+      evidence: { enabled: false },
+    });
+  }
+
   // 2. Disposable / temporary email domain check
   if (isDisposableDomain(parsed.domain) || isDisposableDomain(parsed.canonicalDomain)) {
     const pts = 55;
@@ -257,10 +347,21 @@ export async function runEmailGraphLayer({
     });
   }
 
-  // 3. MX / DNS verification
+  // 3. MX / DNS + SPF / DMARC verification
   if (settings.enableDnsMxCheck) {
-    const mx = await checkDomainMx(parsed.domain, { dnsResolver });
-    if (mx.status === 'no_domain' || mx.status === 'no_mx') {
+    const mx = await checkDomainMx(parsed.domain, { dnsResolver, checkAuthTxt: true });
+    if (mx.status === 'null_mx') {
+      const pts = 55;
+      rawScore += pts;
+      checks.push({
+        id: 'dns_mx',
+        title: 'DNS / MX-записи почтового домена',
+        status: 'fail',
+        score: pts,
+        detail: `Домен "${parsed.domain}" публикует Null MX (RFC 7505) — приём почты явно запрещён`,
+        evidence: mx,
+      });
+    } else if (mx.status === 'no_domain' || mx.status === 'no_mx') {
       const pts = 45;
       rawScore += pts;
       checks.push({
@@ -271,13 +372,24 @@ export async function runEmailGraphLayer({
         detail: `У домена "${parsed.domain}" отсутствуют действующие MX/DNS-записи (${mx.code || mx.status})`,
         evidence: mx,
       });
+    } else if (mx.status === 'a_fallback' && settings.strictEmailDns) {
+      const pts = 40;
+      rawScore += pts;
+      checks.push({
+        id: 'dns_mx',
+        title: 'DNS / MX-записи почтового домена',
+        status: 'fail',
+        score: pts,
+        detail: `Строгий режим DNS: у домена "${parsed.domain}" нет MX-записей (найдена только A-запись ${mx.records.join(', ')})`,
+        evidence: mx,
+      });
     } else if (mx.status === 'dns_unavailable') {
       checks.push({
         id: 'dns_mx',
         title: 'DNS / MX-записи почтового домена',
-        status: 'pass',
+        status: 'unverified',
         score: 0,
-        detail: `DNS-проверка пропущена (сеть/резолвер недоступен: ${mx.code || 'timeout'})`,
+        detail: `Не проверено: DNS-резолвер недоступен (${mx.code || 'timeout'})`,
         evidence: mx,
       });
     } else {
@@ -293,14 +405,114 @@ export async function runEmailGraphLayer({
         evidence: mx,
       });
     }
+
+    // 3b. SPF / DMARC domain authenticity check
+    const auth = mx.auth;
+    if (!auth?.checked || auth.unavailable || mx.status === 'dns_unavailable') {
+      checks.push({
+        id: 'email_dns_auth',
+        title: 'Почтовая инфраструктура домена (SPF / DMARC)',
+        status: 'unverified',
+        score: 0,
+        detail: 'Не проверено: TXT-записи SPF/DMARC не удалось запросить',
+        evidence: auth || {},
+      });
+    } else if (mx.status === 'no_domain' || mx.status === 'null_mx') {
+      checks.push({
+        id: 'email_dns_auth',
+        title: 'Почтовая инфраструктура домена (SPF / DMARC)',
+        status: 'fail',
+        score: 15,
+        detail: `Домен "${parsed.domain}" не имеет действующей почтовой инфраструктуры (SPF/DMARC отсутствуют)`,
+        evidence: auth,
+      });
+      rawScore += 15;
+    } else if (auth.spfRejectAll) {
+      const pts = 35;
+      rawScore += pts;
+      checks.push({
+        id: 'email_dns_auth',
+        title: 'Почтовая инфраструктура домена (SPF / DMARC)',
+        status: 'fail',
+        score: pts,
+        detail: `Домен "${parsed.domain}" запрещает отправку почты (запись "v=spf1 -all" — припаркованный или непочтовый домен)`,
+        evidence: auth,
+      });
+    } else if (!auth.hasSpf && !auth.hasDmarc) {
+      const pts = settings.strictEmailDns ? 30 : 15;
+      rawScore += pts;
+      checks.push({
+        id: 'email_dns_auth',
+        title: 'Почтовая инфраструктура домена (SPF / DMARC)',
+        status: settings.strictEmailDns ? 'fail' : 'warn',
+        score: pts,
+        detail: `У домена "${parsed.domain}" отсутствуют и SPF, и DMARC записи (признак фиктивного или непочтового домена)`,
+        evidence: auth,
+      });
+    } else {
+      checks.push({
+        id: 'email_dns_auth',
+        title: 'Почтовая инфраструктура домена (SPF / DMARC)',
+        status: 'pass',
+        score: 0,
+        detail: `Подтверждены записи домена: SPF=${auth.hasSpf ? 'да' : 'нет'}, DMARC=${auth.hasDmarc ? 'да' : 'нет'}`,
+        evidence: auth,
+      });
+    }
   } else {
     checks.push({
       id: 'dns_mx',
       title: 'DNS / MX-записи почтового домена',
-      status: 'pass',
+      status: 'unverified',
       score: 0,
-      detail: 'MX-проверка отключена в настройках',
+      detail: 'Не проверено: MX/DNS-проверка отключена в настройках',
       evidence: { enabled: false },
+    });
+  }
+
+  // 3c. Optional external Email Verification API
+  const apiCheck = await verifyEmailExternalApi(parsed.rawEmail, settings, { fetchFn });
+  if (apiCheck.score > 0) rawScore += apiCheck.score;
+  checks.push({
+    id: 'email_api',
+    title: 'Внешний Email-API (проверка существования ящика)',
+    status: apiCheck.status,
+    score: apiCheck.score,
+    detail: apiCheck.detail,
+    evidence: apiCheck.evidence,
+  });
+
+  // 3d. 6-digit Email OTP ownership verification
+  if (settings.requireEmailOtp) {
+    if (emailOtpResult && emailOtpResult.status === 'verified') {
+      checks.push({
+        id: 'email_otp',
+        title: 'Подтверждение владения почтой (6-значный код)',
+        status: 'pass',
+        score: 0,
+        detail: emailOtpResult.detail || `Владение почтой ${parsed.canonicalEmail} подтверждено 6-значным кодом`,
+        evidence: { verified: true, otpId: emailOtpResult.otpId || null },
+      });
+    } else {
+      const pts = 70;
+      rawScore += pts;
+      checks.push({
+        id: 'email_otp',
+        title: 'Подтверждение владения почтой (6-значный код)',
+        status: 'fail',
+        score: pts,
+        detail: emailOtpResult?.reason || 'Отсутствует подтверждение почты 6-значным кодом',
+        evidence: { verified: false, code: emailOtpResult?.code || 'missing_otp' },
+      });
+    }
+  } else {
+    checks.push({
+      id: 'email_otp',
+      title: 'Подтверждение владения почтой (6-значный код)',
+      status: 'unverified',
+      score: 0,
+      detail: 'Не проверено: обязательный 6-значный код на почту отключён (включается в настройках SMTP)',
+      evidence: { required: false },
     });
   }
 

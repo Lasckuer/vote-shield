@@ -50,7 +50,83 @@ export function extractClientIp(req, trustProxyHeaders = true) {
   };
 }
 
-async function queryExternalIpIntel(ip, settings) {
+let cachedLocalExternalIntel = null;
+let cachedLocalExternalAt = 0;
+const LOCAL_EXT_IP_TTL_MS = 5 * 60 * 1000;
+
+export function clearLocalExternalIpCache() {
+  cachedLocalExternalIntel = null;
+  cachedLocalExternalAt = 0;
+}
+
+async function resolveLocalExternalIpIntel(settings, fetchFn = globalThis.fetch) {
+  if (!settings.autoDetectLocalExternalIp) return null;
+  const useCache = fetchFn === globalThis.fetch;
+  if (useCache && cachedLocalExternalIntel && Date.now() - cachedLocalExternalAt < LOCAL_EXT_IP_TTL_MS) {
+    return cachedLocalExternalIntel;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1800);
+  try {
+    const provider = settings.geoApiProvider === 'ipinfo' ? 'ipinfo' : 'ip-api';
+    let resolved = null;
+    if (provider === 'ipinfo') {
+      const tokenParam = settings.geoApiKey ? `?token=${encodeURIComponent(settings.geoApiKey)}` : '';
+      const res = await fetchFn(`https://ipinfo.io/json${tokenParam}`, { signal: controller.signal });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.ip && !isLoopbackOrPrivate(data.ip)) {
+          resolved = {
+            externalIp: normalizeIp(data.ip),
+            intel: {
+              provider: 'ipinfo (auto-local)',
+              countryCode: data.country || null,
+              timezone: data.timezone || null,
+              isp: data.org || '',
+              asn: data.org || '',
+              isProxy: Boolean(data.privacy?.vpn || data.privacy?.proxy || data.privacy?.tor),
+              isHosting: Boolean(data.privacy?.hosting || isSuspiciousAsnText(data.org)),
+            },
+          };
+        }
+      }
+    } else {
+      const res = await fetchFn(
+        'http://ip-api.com/json/?fields=status,query,country,countryCode,timezone,isp,org,as,proxy,hosting',
+        { signal: controller.signal }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.status === 'success' && data.query && !isLoopbackOrPrivate(data.query)) {
+          resolved = {
+            externalIp: normalizeIp(data.query),
+            intel: {
+              provider: 'ip-api (auto-local)',
+              countryCode: data.countryCode || null,
+              timezone: data.timezone || null,
+              isp: data.isp || data.org || '',
+              asn: data.as || '',
+              isProxy: Boolean(data.proxy),
+              isHosting: Boolean(data.hosting),
+            },
+          };
+        }
+      }
+    }
+    if (useCache && resolved) {
+      cachedLocalExternalIntel = resolved;
+      cachedLocalExternalAt = Date.now();
+    }
+    return resolved;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function queryExternalIpIntel(ip, settings, fetchFn = globalThis.fetch) {
   if (!settings.geoApiProvider || settings.geoApiProvider === 'none' || isLoopbackOrPrivate(ip)) {
     return null;
   }
@@ -59,7 +135,7 @@ async function queryExternalIpIntel(ip, settings) {
   try {
     if (settings.geoApiProvider === 'ip-api') {
       const url = `http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,country,countryCode,timezone,isp,org,as,proxy,hosting`;
-      const res = await fetch(url, { signal: controller.signal });
+      const res = await fetchFn(url, { signal: controller.signal });
       if (!res.ok) return null;
       const data = await res.json();
       if (data.status !== 'success') return null;
@@ -76,7 +152,7 @@ async function queryExternalIpIntel(ip, settings) {
     if (settings.geoApiProvider === 'ipinfo') {
       const tokenParam = settings.geoApiKey ? `?token=${encodeURIComponent(settings.geoApiKey)}` : '';
       const url = `https://ipinfo.io/${encodeURIComponent(ip)}/json${tokenParam}`;
-      const res = await fetch(url, { signal: controller.signal });
+      const res = await fetchFn(url, { signal: controller.signal });
       if (!res.ok) return null;
       const data = await res.json();
       return {
@@ -97,7 +173,15 @@ async function queryExternalIpIntel(ip, settings) {
   }
 }
 
-export async function runNetworkLayer({ req, body, repo, settings, secretKey }) {
+export async function runNetworkLayer({
+  req,
+  body,
+  repo,
+  settings,
+  secretKey,
+  parsedEmail = null,
+  fetchFn = globalThis.fetch,
+}) {
   const checks = [];
   let rawScore = 0;
 
@@ -105,7 +189,16 @@ export async function runNetworkLayer({ req, body, repo, settings, secretKey }) 
   const headers = req.headers || {};
   const ua = String(headers['user-agent'] || '');
 
-  // 1. Single-use PoW challenge verification
+  // Optional localhost external IP resolution for real local GeoIP/WebRTC testing
+  let localResolved = null;
+  if (isLoopbackOrPrivate(net.ip) && settings.autoDetectLocalExternalIp) {
+    localResolved = await resolveLocalExternalIpIntel(settings, fetchFn);
+  }
+  const effectiveIp = localResolved?.externalIp || net.ip;
+  const effectiveSubnet = localResolved?.externalIp ? extractSubnet(localResolved.externalIp) : net.subnet;
+  const resolvedFromLocal = Boolean(localResolved?.externalIp);
+
+  // 1. Single-use PoW challenge verification (compare against raw socket/proxy IP used when issuing challenge)
   const challengeResult = await verifyChallenge(repo, {
     challenge: body.challenge,
     ip: net.ip,
@@ -137,12 +230,13 @@ export async function runNetworkLayer({ req, body, repo, settings, secretKey }) 
     rawScore += 45;
   }
 
-  // 2. Sliding-window rate limit (IP & Subnet)
+  // 2. Sliding-window rate limit (IP & Subnet) + Cross-account IP reuse check
   const windowMs = Math.max(10, Number(settings.rateLimitWindowSec || 60)) * 1000;
   const sinceMs = Date.now() - windowMs;
-  const [recentIpCount, recentSubnetCount] = await Promise.all([
-    repo.countRecentVotesByIp(net.ip, sinceMs),
-    repo.countRecentVotesBySubnet(net.subnet, sinceMs),
+  const [recentIpCount, recentSubnetCount, priorIpVotes] = await Promise.all([
+    repo.countRecentVotesByIp(effectiveIp, sinceMs),
+    repo.countRecentVotesBySubnet(effectiveSubnet, sinceMs),
+    settings.strictCrossChecks !== false ? repo.findVotesByIp(effectiveIp) : Promise.resolve([]),
   ]);
 
   const ipLimitExceeded = recentIpCount >= Number(settings.rateLimitMaxPerIp || 3);
@@ -157,9 +251,9 @@ export async function runNetworkLayer({ req, body, repo, settings, secretKey }) 
       status: 'fail',
       score: pts,
       detail: ipLimitExceeded
-        ? `Превышен лимит для IP ${net.ip}: ${recentIpCount} попыток за ${settings.rateLimitWindowSec}с (лимит ${settings.rateLimitMaxPerIp})`
-        : `Всплеск активности в подсети ${net.subnet}: ${recentSubnetCount} попыток за ${settings.rateLimitWindowSec}с`,
-      evidence: { ip: net.ip, subnet: net.subnet, recentIpCount, recentSubnetCount },
+        ? `Превышен лимит для IP ${effectiveIp}: ${recentIpCount} попыток за ${settings.rateLimitWindowSec}с (лимит ${settings.rateLimitMaxPerIp})`
+        : `Всплеск активности в подсети ${effectiveSubnet}: ${recentSubnetCount} попыток за ${settings.rateLimitWindowSec}с`,
+      evidence: { ip: effectiveIp, subnet: effectiveSubnet, recentIpCount, recentSubnetCount },
     });
   } else if (recentIpCount >= 1) {
     rawScore += 10;
@@ -168,8 +262,8 @@ export async function runNetworkLayer({ req, body, repo, settings, secretKey }) 
       title: 'Лимит частоты запросов (IP / подсеть)',
       status: 'warn',
       score: 10,
-      detail: `Повторная попытка с того же IP ${net.ip} за последнее окно (${recentIpCount} ранее)`,
-      evidence: { ip: net.ip, subnet: net.subnet, recentIpCount, recentSubnetCount },
+      detail: `Повторная попытка с того же IP ${effectiveIp} за последнее окно (${recentIpCount} ранее)`,
+      evidence: { ip: effectiveIp, subnet: effectiveSubnet, recentIpCount, recentSubnetCount },
     });
   } else {
     checks.push({
@@ -177,14 +271,49 @@ export async function runNetworkLayer({ req, body, repo, settings, secretKey }) 
       title: 'Лимит частоты запросов (IP / подсеть)',
       status: 'pass',
       score: 0,
-      detail: `Частота в норме (IP: ${net.ip}, подсеть: ${net.subnet})`,
-      evidence: { ip: net.ip, subnet: net.subnet, recentIpCount, recentSubnetCount },
+      detail: `Частота в норме (IP: ${effectiveIp}, подсеть: ${effectiveSubnet})`,
+      evidence: { ip: effectiveIp, subnet: effectiveSubnet, recentIpCount, recentSubnetCount },
     });
   }
 
+  // 2b. Strict cross-account IP reuse check (catches voting with a different email from the same IP regardless of rate-limit window)
+  if (settings.strictCrossChecks !== false) {
+    const currentCanonical = parsedEmail?.canonicalEmail || String(body.email || '').trim().toLowerCase();
+    const otherEmailVotes = priorIpVotes.filter(
+      (v) => v.canonical_email && v.canonical_email.toLowerCase() !== currentCanonical
+    );
+    const otherEmails = [...new Set(otherEmailVotes.map((v) => v.raw_email || v.canonical_email))];
+
+    if (otherEmails.length > 0) {
+      const pts = otherEmails.length >= 2 ? 45 : 35;
+      rawScore += pts;
+      checks.push({
+        id: 'ip_multi_account',
+        title: 'Уникальность IP между разными почтами (кросс-проверка)',
+        status: 'fail',
+        score: pts,
+        detail: `С IP ${effectiveIp} уже голосовали другие почты (${otherEmails.length} акк.: ${otherEmails.slice(0, 3).join(', ')})`,
+        evidence: {
+          ip: effectiveIp,
+          otherEmailCount: otherEmails.length,
+          otherEmails: otherEmails.slice(0, 5),
+        },
+      });
+    } else {
+      checks.push({
+        id: 'ip_multi_account',
+        title: 'Уникальность IP между разными почтами (кросс-проверка)',
+        status: 'pass',
+        score: 0,
+        detail: `Другие email с IP ${effectiveIp} ранее не голосовали`,
+        evidence: { ip: effectiveIp, otherEmailCount: 0 },
+      });
+    }
+  }
+
   // 3. VPN / Tor / Datacenter CIDR + optional external IP-intel
-  const ipClass = classifyIpLocal(net.ip);
-  const externalIntel = await queryExternalIpIntel(net.ip, settings);
+  const ipClass = classifyIpLocal(effectiveIp);
+  const externalIntel = localResolved?.intel || (await queryExternalIpIntel(effectiveIp, settings, fetchFn));
   const externalRisk =
     externalIntel && (externalIntel.isProxy || externalIntel.isHosting || isSuspiciousAsnText(externalIntel.asn || externalIntel.isp));
 
@@ -196,7 +325,7 @@ export async function runNetworkLayer({ req, body, repo, settings, secretKey }) 
       status: 'fail',
       score: 45,
       detail: `Обнаружен выходной узел Tor: ${ipClass.label} (${ipClass.matchedCidr})`,
-      evidence: { ipClass, externalIntel },
+      evidence: { ipClass, externalIntel, resolvedFromLocal },
     });
   } else if (ipClass.category === 'vpn' || ipClass.category === 'datacenter' || externalRisk) {
     const pts = ipClass.category === 'vpn' || externalIntel?.isProxy ? 35 : 30;
@@ -209,7 +338,16 @@ export async function runNetworkLayer({ req, body, repo, settings, secretKey }) 
       detail: externalRisk
         ? `Внешняя проверка (${externalIntel.provider}): обнаружен VPN/хостинг (${externalIntel.isp || externalIntel.asn})`
         : `IP принадлежит ${ipClass.category === 'vpn' ? 'VPN-провайдеру' : 'дата-центру'}: ${ipClass.label}`,
-      evidence: { ipClass, externalIntel },
+      evidence: { ipClass, externalIntel, resolvedFromLocal },
+    });
+  } else if (ipClass.category === 'local') {
+    checks.push({
+      id: 'ip_reputation',
+      title: 'Репутация IP (VPN / Tor / Datacenter)',
+      status: 'unverified',
+      score: 0,
+      detail: `Не проверено: локальный адрес (${effectiveIp}). Включите «Авто-определение внешнего IP на localhost» в настройках для локального теста.`,
+      evidence: { ipClass, externalIntel, resolvedFromLocal: false },
     });
   } else {
     checks.push({
@@ -217,8 +355,10 @@ export async function runNetworkLayer({ req, body, repo, settings, secretKey }) 
       title: 'Репутация IP (VPN / Tor / Datacenter)',
       status: 'pass',
       score: 0,
-      detail: ipClass.category === 'local' ? `Локальный адрес (${net.ip})` : `IP не найден в списках VPN/Tor/DC (${net.ip})`,
-      evidence: { ipClass, externalIntel },
+      detail: resolvedFromLocal
+        ? `Внешний IP (${effectiveIp}, определён локально) не найден в списках VPN/Tor/DC`
+        : `IP не найден в списках VPN/Tor/DC (${effectiveIp})`,
+      evidence: { ipClass, externalIntel, resolvedFromLocal },
     });
   }
 
@@ -305,8 +445,10 @@ export async function runNetworkLayer({ req, body, repo, settings, secretKey }) 
     rawScore: Math.min(100, rawScore),
     checks,
     context: {
-      ip: net.ip,
-      subnet: net.subnet,
+      ip: effectiveIp,
+      rawIp: net.ip,
+      subnet: effectiveSubnet,
+      resolvedFromLocal,
       ipClass,
       externalIntel,
     },

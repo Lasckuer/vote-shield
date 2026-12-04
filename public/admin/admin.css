@@ -29,6 +29,7 @@ body {
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   background: var(--bg);
   color: var(--text);
+  accent-color: #818cf8;
 }
 
 [hidden] {
@@ -108,6 +109,7 @@ label {
 }
 
 input[type="text"],
+input[type="email"],
 input[type="password"],
 input[type="number"],
 input[type="search"],
@@ -577,6 +579,7 @@ select:focus-visible {
 .lm-passed { background: var(--success-soft); color: #86efac; border-color: rgba(34, 197, 94, 0.25); }
 .lm-warn { background: var(--warn-soft); color: #fde68a; border-color: rgba(245, 158, 11, 0.3); }
 .lm-failed { background: var(--danger-soft); color: #fecaca; border-color: rgba(239, 68, 68, 0.4); }
+.lm-unverified { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; border-color: rgba(148, 163, 184, 0.3); }
 .lm-disabled { background: rgba(148, 163, 184, 0.12); color: var(--muted); }
 
 .reason-cell {
@@ -789,6 +792,25 @@ dialog[open].confirm-dialog {
 .check-item.fail { border-left: 3px solid var(--danger); }
 .check-item.warn { border-left: 3px solid var(--warn); }
 .check-item.pass { border-left: 3px solid var(--success); }
+.check-item.unverified { border-left: 3px solid #64748b; background: rgba(30, 41, 59, 0.45); }
+.check-item.skipped { border-left: 3px solid #475569; opacity: 0.72; }
+
+.check-status-tag {
+  display: inline-block;
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 0.08rem 0.4rem;
+  border-radius: 999px;
+  margin-left: 0.45rem;
+  vertical-align: middle;
+}
+.check-status-tag.pass { background: var(--success-soft); color: #86efac; }
+.check-status-tag.fail { background: var(--danger-soft); color: #fecaca; }
+.check-status-tag.warn { background: var(--warn-soft); color: #fde68a; }
+.check-status-tag.unverified { background: rgba(100, 116, 139, 0.25); color: #cbd5e1; }
+.check-status-tag.skipped { background: rgba(71, 85, 105, 0.25); color: var(--muted); }
+
+.badge-unverified { background: rgba(100, 116, 139, 0.25); color: #cbd5e1; }
 
 .check-title {
   font-weight: 600;
@@ -845,23 +867,103 @@ dialog[open].confirm-dialog {
   display: inline-block;
 }
 .dot-email-ok { background: #22c55e; }
+.dot-email-flag { background: #f59e0b; }
 .dot-email-block { background: #ef4444; }
 .dot-ip { background: #38bdf8; }
 .dot-device { background: #a855f7; }
-.dot-storage { background: #f59e0b; }
+.dot-storage { background: #fb923c; }
+
+.graph-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  margin-bottom: 0.75rem;
+}
+
+.graph-search-input {
+  max-width: 280px;
+  padding: 0.45rem 0.75rem !important;
+  font-size: 0.84rem !important;
+}
+
+.graph-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.graph-physics-menu {
+  position: relative;
+}
+
+.graph-physics-menu > summary {
+  list-style: none;
+}
+
+.graph-physics-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.physics-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 0.45rem);
+  z-index: 20;
+  width: 265px;
+  padding: 0.9rem 1rem;
+  border-radius: 12px;
+  background: #131c31;
+  border: 1px solid rgba(129, 140, 248, 0.35);
+  box-shadow: 0 18px 45px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.physics-slider-row label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.78rem;
+  color: #cbd5e1;
+  margin-bottom: 0.25rem;
+}
+
+.physics-slider-row input[type="range"] {
+  width: 100%;
+  cursor: pointer;
+}
 
 .graph-stage {
-  background: #080d18;
+  position: relative;
+  background: radial-gradient(circle at 50% 45%, #0e1629 0%, #070b15 100%);
   border: 1px solid var(--border);
   border-radius: 12px;
   overflow: hidden;
+  height: 540px;
   min-height: 460px;
+  touch-action: none;
+  user-select: none;
 }
 
-#graph-svg {
+#graph-canvas {
   width: 100%;
-  height: 500px;
+  height: 100%;
   display: block;
+}
+
+.graph-empty-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  text-align: center;
+  padding: 1.5rem;
+  color: var(--muted);
+  font-size: 0.92rem;
+  pointer-events: none;
 }
 
 .hubs-list {
@@ -872,11 +974,70 @@ dialog[open].confirm-dialog {
 }
 
 .hub-card {
+  width: 100%;
+  text-align: left;
+  color: var(--text);
   padding: 0.65rem 0.8rem;
   border-radius: 10px;
   background: var(--panel-2);
   border: 1px solid rgba(239, 68, 68, 0.3);
   font-size: 0.83rem;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.hub-card:hover {
+  border-color: rgba(129, 140, 248, 0.75);
+  background: #1c2844;
+}
+
+.smtp-test-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 0.6rem;
+  align-items: center;
+  margin-top: 0.4rem;
+}
+
+.dev-otps-box {
+  margin-top: 0.85rem;
+  padding: 0.8rem 0.95rem;
+  border-radius: 10px;
+  background: rgba(99, 102, 241, 0.1);
+  border: 1px solid rgba(99, 102, 241, 0.32);
+}
+
+.dev-otps-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 0.5rem;
+  font-size: 0.84rem;
+}
+
+.dev-otps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  font-size: 0.8rem;
+}
+
+.dev-otp-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.4rem 0.6rem;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.75);
+}
+
+.dev-otp-code {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 0.95rem;
+  font-weight: 700;
+  letter-spacing: 0.15em;
+  color: #a5b4fc;
 }
 
 .node-inspector {

@@ -174,25 +174,62 @@
           <section class="panel graph-canvas-panel">
             <div class="panel-header">
               <div>
-                <h2>Граф связей (Email ↔ IP ↔ Отпечаток ↔ Хранилище)</h2>
-                <p class="panel-sub">Общие узлы показывают попытки накрутки с разных почт с одного устройства, IP или хранилища</p>
+                <h2>Граф связей (Obsidian Physics)</h2>
+                <p class="panel-sub">Перетаскивайте узлы, приближайте колесом мыши, панорамируйте фон. Двойной клик по узлу — закрепить/открепить.</p>
               </div>
               <div class="graph-legend">
                 <span class="leg"><i class="dot dot-email-ok"></i>Email (принят)</span>
+                <span class="leg"><i class="dot dot-email-flag"></i>Email (флаг)</span>
                 <span class="leg"><i class="dot dot-email-block"></i>Email (блок)</span>
                 <span class="leg"><i class="dot dot-ip"></i>IP</span>
                 <span class="leg"><i class="dot dot-device"></i>ПК/Отпечаток</span>
                 <span class="leg"><i class="dot dot-storage"></i>Хранилище</span>
               </div>
             </div>
+
+            <div class="graph-toolbar">
+              <input type="search" id="graph-search" class="graph-search-input" placeholder="Поиск узла (email, IP, ПК)..." aria-label="Поиск узла в графе">
+              <div class="graph-toolbar-actions">
+                <button type="button" id="graph-pause-btn" class="btn btn-secondary btn-sm">⏸ Пауза физики</button>
+                <button type="button" id="graph-zoom-out" class="btn btn-secondary btn-sm" aria-label="Отдалить граф">−</button>
+                <button type="button" id="graph-zoom-in" class="btn btn-secondary btn-sm" aria-label="Приблизить граф">+</button>
+                <button type="button" id="graph-fit-btn" class="btn btn-secondary btn-sm">⤢ Вписать</button>
+                <details class="graph-physics-menu">
+                  <summary class="btn btn-outline btn-sm">⚙ Физика</summary>
+                  <div class="physics-popover">
+                    <div class="physics-slider-row">
+                      <label for="phys-repulsion">Отталкивание <span id="phys-repulsion-val">2800</span></label>
+                      <input type="range" id="phys-repulsion" min="600" max="7000" step="100" value="2800">
+                    </div>
+                    <div class="physics-slider-row">
+                      <label for="phys-link-force">Сила связей <span id="phys-link-force-val">0.045</span></label>
+                      <input type="range" id="phys-link-force" min="10" max="140" step="5" value="45">
+                    </div>
+                    <div class="physics-slider-row">
+                      <label for="phys-link-dist">Длина связей <span id="phys-link-dist-val">115</span></label>
+                      <input type="range" id="phys-link-dist" min="50" max="240" step="5" value="115">
+                    </div>
+                    <div class="physics-slider-row">
+                      <label for="phys-center-force">Гравитация к центру <span id="phys-center-force-val">0.014</span></label>
+                      <input type="range" id="phys-center-force" min="2" max="50" step="2" value="14">
+                    </div>
+                    <button type="button" id="graph-reset-physics" class="btn btn-ghost btn-sm full-width">Сбросить физику и пины</button>
+                  </div>
+                </details>
+              </div>
+            </div>
+
             <div class="graph-stage" id="graph-stage">
-              <svg id="graph-svg" viewBox="0 0 900 520" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Граф связей аккаунтов"></svg>
+              <canvas id="graph-canvas" role="img" aria-label="Интерактивный физический граф связей аккаунтов"></canvas>
+              <div id="graph-empty-overlay" class="graph-empty-overlay">
+                Граф пуст — отправьте несколько голосов для визуализации связей
+              </div>
             </div>
           </section>
 
           <aside class="panel graph-side">
             <h2>Общие узлы (подозрение на ферму)</h2>
-            <p class="panel-sub">Атрибуты, через которые связаны 2 и более аккаунтов</p>
+            <p class="panel-sub">Нажмите на карточку, чтобы сфокусироваться на узле в графе</p>
             <div id="shared-hubs-list" class="hubs-list"></div>
             <div id="graph-node-inspector" class="node-inspector" hidden>
               <h3>Выбранный узел</h3>
@@ -248,13 +285,124 @@
 
             <div class="checkbox-stack">
               <label class="toggle-inline">
+                <input type="checkbox" id="set-strictCrossChecks">
+                <span>Жёсткие кросс-проверки (повторный IP и повторная связка гео+окружения для разных почт = провал)</span>
+              </label>
+              <label class="toggle-inline">
+                <input type="checkbox" id="set-autoDetectLocalExternalIp">
+                <span>Авто-определять внешний IP на localhost (для локального теста GeoIP и WebRTC; без него ставится «Не проверено»)</span>
+              </label>
+              <label class="toggle-inline">
+                <input type="checkbox" id="set-enableEmailQualityCheck">
+                <span>Детектор рандомных, мусорных и фиктивных почт (asdfgh, xkqzpv, test123, опечатки доменов)</span>
+              </label>
+              <label class="toggle-inline">
                 <input type="checkbox" id="set-enableDnsMxCheck">
-                <span>Проверять MX / DNS записи почтовых доменов</span>
+                <span>Проверять MX / SPF / DMARC записи почтовых доменов</span>
+              </label>
+              <label class="toggle-inline">
+                <input type="checkbox" id="set-strictEmailDns">
+                <span>Строгий MX/SPF/DMARC (отклонять домены без MX-записи и без SPF/DMARC)</span>
               </label>
               <label class="toggle-inline">
                 <input type="checkbox" id="set-trustProxyHeaders">
                 <span>Доверять заголовкам прокси (X-Forwarded-For, CF-Connecting-IP, X-Geo-Country)</span>
               </label>
+            </div>
+
+            <hr class="divider">
+            <h3>Подтверждение почты 6-значным кодом (SMTP / OTP)</h3>
+            <p class="panel-sub">Включите обязательную проверку владения почтой. Можно подключить любой SMTP-сервер или локальный режим отладки (dev_log).</p>
+
+            <div class="checkbox-stack" style="margin-bottom:0.85rem;">
+              <label class="toggle-inline">
+                <input type="checkbox" id="set-requireEmailOtp">
+                <span>Требовать подтверждение email 6-значным кодом перед голосованием</span>
+              </label>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label for="set-smtpMode">Режим отправки кодов</label>
+                <select id="set-smtpMode">
+                  <option value="smtp">Реальный SMTP-сервер (Gmail / Yandex / Mail.ru / Resend / свой)</option>
+                  <option value="dev_log">Локальный режим отладки (dev_log — код виден только админу)</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="set-smtpFrom">Адрес отправителя (From)</label>
+                <input type="text" id="set-smtpFrom" placeholder="VoteShield &lt;no-reply@example.com&gt;">
+              </div>
+            </div>
+
+            <div id="smtp-fields-wrap">
+              <div class="form-grid-3">
+                <div class="form-row">
+                  <label for="set-smtpHost">SMTP Host</label>
+                  <input type="text" id="set-smtpHost" placeholder="smtp.yandex.ru / smtp.gmail.com">
+                </div>
+                <div class="form-row">
+                  <label for="set-smtpPort">SMTP Port</label>
+                  <input type="number" id="set-smtpPort" min="1" max="65535" step="1" placeholder="587">
+                </div>
+                <div class="form-row" style="display:flex;align-items:flex-end;padding-bottom:0.45rem;">
+                  <label class="toggle-inline">
+                    <input type="checkbox" id="set-smtpSecure">
+                    <span>SSL/TLS (порт 465)</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="form-row">
+                  <label for="set-smtpUser">SMTP Логин</label>
+                  <input type="text" id="set-smtpUser" autocomplete="off" placeholder="user@example.com">
+                </div>
+                <div class="form-row">
+                  <label for="set-smtpPass">SMTP Пароль / App Password</label>
+                  <input type="password" id="set-smtpPass" autocomplete="new-password" placeholder="Оставьте пустым, чтобы не менять">
+                  <span id="smtp-pass-hint" class="hint"></span>
+                </div>
+              </div>
+            </div>
+
+            <div class="smtp-test-row">
+              <input type="email" id="smtp-test-to" placeholder="Email для тестового письма...">
+              <button type="button" id="smtp-test-btn" class="btn btn-outline btn-sm">Проверить SMTP</button>
+            </div>
+            <div id="smtp-test-msg" class="saved-msg" role="status" aria-live="polite" style="margin-top:0.35rem;"></div>
+
+            <div id="dev-otps-panel" class="dev-otps-box" hidden>
+              <div class="dev-otps-head">
+                <strong>Локальные OTP-коды (режим dev_log)</strong>
+                <button type="button" id="refresh-dev-otps-btn" class="btn btn-ghost btn-sm">Обновить</button>
+              </div>
+              <div id="dev-otps-list" class="dev-otps-list"></div>
+            </div>
+
+            <hr class="divider">
+            <h3>Внешний Email-API (опциональная проверка существования ящика)</h3>
+            <p class="panel-sub">Проверяет доставляемость реального ящика через сторонний сервис.</p>
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label for="set-emailApiProvider">Провайдер Email-API</label>
+                <select id="set-emailApiProvider">
+                  <option value="none">Отключено</option>
+                  <option value="abstract">AbstractAPI Email Validation</option>
+                  <option value="kickbox">Kickbox</option>
+                  <option value="zerobounce">ZeroBounce</option>
+                  <option value="custom">Свой JSON-эндпоинт (Custom URL)</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="set-emailApiKey">API ключ</label>
+                <input type="password" id="set-emailApiKey" autocomplete="new-password" placeholder="Оставьте пустым, чтобы не менять">
+                <span id="email-api-key-hint" class="hint"></span>
+              </div>
+            </div>
+            <div class="form-row" id="email-api-custom-wrap" hidden>
+              <label for="set-emailApiCustomUrl">Custom Email-API URL (будет добавлен параметр ?email=...)</label>
+              <input type="text" id="set-emailApiCustomUrl" placeholder="https://api.example.com/verify-email">
             </div>
 
             <hr class="divider">

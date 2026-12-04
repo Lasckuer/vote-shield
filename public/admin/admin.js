@@ -1,4 +1,5 @@
 // VoteShield Admin Panel client logic
+import { createObsidianGraph } from './graph-view.js';
 
 const DESKTOP_TOKEN = window.voteShieldDesktop?.desktopToken || '';
 const IS_DESKTOP = Boolean(window.voteShieldDesktop?.isDesktop);
@@ -246,7 +247,10 @@ for (const btn of document.querySelectorAll('.tab')) {
       p.hidden = p.id !== `tab-${target}`;
       p.classList.toggle('active', p.id === `tab-${target}`);
     }
-    if (target === 'graph') loadGraph();
+    if (target === 'graph') {
+      loadGraph();
+      requestAnimationFrame(() => obsidianGraph?.resize());
+    }
     if (target === 'settings') loadSettings();
   });
 }
@@ -340,8 +344,18 @@ async function loadAttempts() {
 
       const matrixHtml = (item.layerResults || [])
         .map((lr) => {
-          const icon = lr.status === 'passed' ? '✓' : lr.status === 'failed' ? '✕' : lr.status === 'warn' ? '!' : '–';
-          return `<span class="lm-pill lm-${lr.status}" title="${escapeHtml(lr.title)}: ${lr.weightedScore} балл.">${icon} ${escapeHtml(lr.shortTitle)}</span>`;
+          const icon =
+            lr.status === 'passed'
+              ? '✓'
+              : lr.status === 'failed'
+                ? '✕'
+                : lr.status === 'warn'
+                  ? '!'
+                  : lr.status === 'unverified'
+                    ? '?'
+                    : '–';
+          const unvNote = lr.unverifiedChecks > 0 ? ` · ${lr.unverifiedChecks} не пров.` : '';
+          return `<span class="lm-pill lm-${lr.status}" title="${escapeHtml(lr.title)}: ${lr.weightedScore} балл.${unvNote}">${icon} ${escapeHtml(lr.shortTitle)}</span>`;
         })
         .join('');
 
@@ -421,31 +435,55 @@ async function openAttemptDetail(id) {
     </div>
   `;
 
+  const CHECK_STATUS_LABELS = {
+    pass: 'Пройдено',
+    fail: 'Провал',
+    warn: 'Внимание',
+    unverified: 'Не проверено',
+    skipped: 'Отключено',
+  };
+
   const layersHtml = (item.layerResults || [])
     .map((lr) => {
       const statusText =
         lr.status === 'passed'
-          ? 'ПРОЙДЕНА'
+          ? lr.unverifiedChecks > 0
+            ? `ПРОЙДЕНА (${lr.unverifiedChecks} не пров.)`
+            : 'ПРОЙДЕНА'
           : lr.status === 'failed'
             ? 'НЕ ПРОЙДЕНА'
             : lr.status === 'warn'
               ? 'ВНИМАНИЕ'
-              : 'ОТКЛЮЧЕНА';
+              : lr.status === 'unverified'
+                ? 'НЕ ПРОВЕРЕНА'
+                : 'ОТКЛЮЧЕНА';
       const badgeCls =
         lr.status === 'passed'
           ? 'badge-accepted'
           : lr.status === 'failed'
             ? 'badge-hard_blocked'
-            : 'badge-flagged';
+            : lr.status === 'unverified'
+              ? 'badge-unverified'
+              : 'badge-flagged';
 
       const checksHtml = (lr.checks || [])
         .map((c) => {
-          const icon = c.status === 'pass' ? '✅' : c.status === 'fail' ? '❌' : c.status === 'warn' ? '⚠️' : '⏭️';
+          const icon =
+            c.status === 'pass'
+              ? '✅'
+              : c.status === 'fail'
+                ? '❌'
+                : c.status === 'warn'
+                  ? '⚠️'
+                  : c.status === 'unverified'
+                    ? '❓'
+                    : '⏭️';
+          const stLabel = CHECK_STATUS_LABELS[c.status] || c.status;
           return `
             <li class="check-item ${c.status}">
               <span aria-hidden="true">${icon}</span>
               <div>
-                <span class="check-title">${escapeHtml(c.title)}</span>
+                <span class="check-title">${escapeHtml(c.title)}<span class="check-status-tag ${c.status}">${escapeHtml(stLabel)}</span></span>
                 <span class="check-detail">${escapeHtml(c.detail)}</span>
               </div>
               <span class="check-pts ${c.score === 0 ? 'zero' : ''}">${c.score > 0 ? `+${c.score}` : '0'}</span>
@@ -480,13 +518,58 @@ async function openAttemptDetail(id) {
   attemptDialog.showModal();
 }
 
-// --- Relation Graph Visualization ---
-async function loadGraph() {
-  const data = await apiFetch('/api/admin/graph');
-  const svg = document.getElementById('graph-svg');
-  const hubsEl = document.getElementById('shared-hubs-list');
+// --- Relation Graph Visualization (Obsidian-style Physics Canvas) ---
+let obsidianGraph = null;
+
+function ensureGraphInstance() {
+  if (obsidianGraph) return obsidianGraph;
   const inspector = document.getElementById('graph-node-inspector');
   const inspectorDetails = document.getElementById('graph-node-details');
+
+  obsidianGraph = createObsidianGraph({
+    canvas: document.getElementById('graph-canvas'),
+    emptyOverlay: document.getElementById('graph-empty-overlay'),
+    searchInput: document.getElementById('graph-search'),
+    pauseBtn: document.getElementById('graph-pause-btn'),
+    zoomInBtn: document.getElementById('graph-zoom-in'),
+    zoomOutBtn: document.getElementById('graph-zoom-out'),
+    fitBtn: document.getElementById('graph-fit-btn'),
+    resetPhysicsBtn: document.getElementById('graph-reset-physics'),
+    sliders: {
+      repulsion: document.getElementById('phys-repulsion'),
+      repulsionVal: document.getElementById('phys-repulsion-val'),
+      linkForce: document.getElementById('phys-link-force'),
+      linkForceVal: document.getElementById('phys-link-force-val'),
+      linkDistance: document.getElementById('phys-link-dist'),
+      linkDistanceVal: document.getElementById('phys-link-dist-val'),
+      centerForce: document.getElementById('phys-center-force'),
+      centerForceVal: document.getElementById('phys-center-force-val'),
+    },
+    onSelectNode: (node, neighbors) => {
+      if (!node) {
+        inspector.hidden = true;
+        return;
+      }
+      inspector.hidden = false;
+      inspectorDetails.innerHTML = `
+        <p><strong>${escapeHtml(node.label)}</strong></p>
+        <p class="muted">Тип: ${escapeHtml(node.type)} · Степень: ${node.degree}${node.pinned ? ' · Закреплён' : ''}</p>
+        ${node.verdict ? `<p>Вердикт: <span class="badge badge-${node.verdict}">${VERDICT_LABELS[node.verdict] || node.verdict}</span></p>` : ''}
+        ${node.riskScore !== null && node.riskScore !== undefined ? `<p class="muted">Макс. риск: ${node.riskScore}</p>` : ''}
+        <p class="muted" style="margin-top:0.5rem;">Связан с (${neighbors.length}):</p>
+        <ul style="margin:0.35rem 0 0;padding-left:1.1rem;font-size:0.8rem;">
+          ${neighbors.map((c) => `<li>${escapeHtml(c.label)}</li>`).join('')}
+        </ul>
+      `;
+    },
+  });
+  return obsidianGraph;
+}
+
+async function loadGraph() {
+  const data = await apiFetch('/api/admin/graph');
+  const hubsEl = document.getElementById('shared-hubs-list');
+  const graph = ensureGraphInstance();
 
   if (!data.sharedHubs.length) {
     hubsEl.innerHTML = '<p class="muted">Общих узлов между несколькими аккаунтами пока нет.</p>';
@@ -495,150 +578,105 @@ async function loadGraph() {
       .slice(0, 12)
       .map(
         (h) => `
-          <div class="hub-card">
+          <button type="button" class="hub-card" data-hub-id="${escapeHtml(h.id)}">
             <strong>${escapeHtml(h.label)}</strong>
             <div class="email-sub">Тип: ${escapeHtml(h.type)} · Связей с email: ${h.degree}</div>
-          </div>
+          </button>
         `
       )
       .join('');
-  }
 
-  // Filter out broad subnet/canvas and keep the most connected / most recent 80 nodes legible
-  const visibleNodes = data.nodes
-    .filter((n) => n.type !== 'subnet' && n.type !== 'canvas')
-    .sort((a, b) => (b.degree || 0) - (a.degree || 0) || (b.first_seen_ms || 0) - (a.first_seen_ms || 0))
-    .slice(0, 80);
-  const visibleSet = new Set(visibleNodes.map((n) => n.id));
-  const visibleEdges = data.edges.filter((e) => visibleSet.has(e.source) && visibleSet.has(e.target));
-
-  if (!visibleNodes.length) {
-    inspector.hidden = true;
-    svg.innerHTML =
-      '<text x="450" y="260" text-anchor="middle" fill="#94a3b8" font-size="15">Граф пуст — отправьте несколько голосов для визуализации связей</text>';
-    return;
-  }
-
-  // Deterministic force-directed layout (80 iterations)
-  const W = 900;
-  const H = 520;
-  const pos = new Map();
-  visibleNodes.forEach((n, idx) => {
-    const angle = (idx / visibleNodes.length) * Math.PI * 2;
-    const radius = n.type === 'email' ? 185 : 95;
-    pos.set(n.id, {
-      x: W / 2 + Math.cos(angle) * radius,
-      y: H / 2 + Math.sin(angle) * radius,
-      vx: 0,
-      vy: 0,
-    });
-  });
-
-  for (let iter = 0; iter < 70; iter++) {
-    // Repulsion
-    for (let i = 0; i < visibleNodes.length; i++) {
-      const a = pos.get(visibleNodes[i].id);
-      for (let j = i + 1; j < visibleNodes.length; j++) {
-        const b = pos.get(visibleNodes[j].id);
-        let dx = a.x - b.x;
-        let dy = a.y - b.y;
-        const dist = Math.hypot(dx, dy) || 1;
-        const force = 2200 / (dist * dist);
-        dx = (dx / dist) * force;
-        dy = (dy / dist) * force;
-        a.vx += dx;
-        a.vy += dy;
-        b.vx -= dx;
-        b.vy -= dy;
-      }
-    }
-    // Spring attraction on edges
-    for (const e of visibleEdges) {
-      const a = pos.get(e.source);
-      const b = pos.get(e.target);
-      if (!a || !b) continue;
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const dist = Math.hypot(dx, dy) || 1;
-      const force = (dist - 105) * 0.04;
-      const fx = (dx / dist) * force;
-      const fy = (dy / dist) * force;
-      a.vx += fx;
-      a.vy += fy;
-      b.vx -= fx;
-      b.vy -= fy;
-    }
-    // Center gravity & integrate
-    for (const n of visibleNodes) {
-      const p = pos.get(n.id);
-      p.vx += (W / 2 - p.x) * 0.012;
-      p.vy += (H / 2 - p.y) * 0.012;
-      p.x = Math.max(55, Math.min(W - 55, p.x + p.vx * 0.45));
-      p.y = Math.max(40, Math.min(H - 40, p.y + p.vy * 0.45));
-      p.vx *= 0.6;
-      p.vy *= 0.6;
+    for (const card of hubsEl.querySelectorAll('.hub-card')) {
+      card.addEventListener('click', () => {
+        graph.focusNode(card.dataset.hubId);
+      });
     }
   }
 
-  const nodeColor = (n) => {
-    if (n.type === 'email') {
-      return n.verdict && n.verdict.includes('blocked') ? '#ef4444' : '#22c55e';
-    }
-    if (n.type === 'ip') return '#38bdf8';
-    if (n.type === 'device') return '#a855f7';
-    if (n.type === 'storage' || n.type === 'cookie') return '#f59e0b';
-    return '#94a3b8';
-  };
-
-  const edgesSvg = visibleEdges
-    .map((e) => {
-      const a = pos.get(e.source);
-      const b = pos.get(e.target);
-      return `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="rgba(148,163,184,0.35)" stroke-width="${Math.min(4, 1 + e.weight * 0.6)}"/>`;
-    })
-    .join('');
-
-  const nodesSvg = visibleNodes
-    .map((n) => {
-      const p = pos.get(n.id);
-      const r = n.type === 'email' ? 12 : n.degree >= 2 ? 11 : 8;
-      const shortLabel = n.label.length > 22 ? `${n.label.slice(0, 20)}…` : n.label;
-      return `
-        <g class="g-node" data-node-id="${escapeHtml(n.id)}" style="cursor:pointer">
-          <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r}" fill="${nodeColor(n)}" stroke="#0b1020" stroke-width="2"/>
-          <text x="${p.x.toFixed(1)}" y="${(p.y + r + 13).toFixed(1)}" text-anchor="middle" fill="#cbd5e1" font-size="11">${escapeHtml(shortLabel)}</text>
-        </g>
-      `;
-    })
-    .join('');
-
-  svg.innerHTML = `${edgesSvg}${nodesSvg}`;
-
-  const nodeMap = new Map(visibleNodes.map((n) => [n.id, n]));
-  for (const el of svg.querySelectorAll('.g-node')) {
-    el.addEventListener('click', () => {
-      const node = nodeMap.get(el.dataset.nodeId);
-      if (!node) return;
-      const connected = visibleEdges
-        .filter((e) => e.source === node.id || e.target === node.id)
-        .map((e) => (e.source === node.id ? e.target : e.source))
-        .map((id) => nodeMap.get(id)?.label || id);
-
-      inspector.hidden = false;
-      inspectorDetails.innerHTML = `
-        <p><strong>${escapeHtml(node.label)}</strong></p>
-        <p class="muted">Тип: ${escapeHtml(node.type)} · Степень: ${node.degree}</p>
-        ${node.verdict ? `<p>Вердикт: <span class="badge badge-${node.verdict}">${VERDICT_LABELS[node.verdict] || node.verdict}</span></p>` : ''}
-        <p class="muted" style="margin-top:0.5rem;">Связан с:</p>
-        <ul style="margin:0.35rem 0 0;padding-left:1.1rem;font-size:0.8rem;">
-          ${connected.map((c) => `<li>${escapeHtml(c)}</li>`).join('')}
-        </ul>
-      `;
-    });
-  }
+  graph.update(data);
 }
 
 // --- Settings ---
+function syncSettingsVisibility() {
+  const smtpMode = document.getElementById('set-smtpMode')?.value || 'smtp';
+  const smtpFieldsWrap = document.getElementById('smtp-fields-wrap');
+  const devOtpsPanel = document.getElementById('dev-otps-panel');
+  if (smtpFieldsWrap) smtpFieldsWrap.hidden = smtpMode === 'dev_log';
+  if (devOtpsPanel) devOtpsPanel.hidden = smtpMode !== 'dev_log';
+
+  const emailApiProv = document.getElementById('set-emailApiProvider')?.value || 'none';
+  const customWrap = document.getElementById('email-api-custom-wrap');
+  if (customWrap) customWrap.hidden = emailApiProv !== 'custom';
+}
+
+document.getElementById('set-smtpMode')?.addEventListener('change', () => {
+  syncSettingsVisibility();
+  if (document.getElementById('set-smtpMode')?.value === 'dev_log') {
+    loadDevOtps();
+  }
+});
+document.getElementById('set-emailApiProvider')?.addEventListener('change', syncSettingsVisibility);
+
+async function loadDevOtps() {
+  const listEl = document.getElementById('dev-otps-list');
+  if (!listEl) return;
+  try {
+    const data = await apiFetch('/api/admin/dev-otps');
+    if (!data.enabled || !data.items?.length) {
+      listEl.innerHTML = '<span class="muted">Активных dev-кодов пока нет. Запросите код на странице голосования.</span>';
+      return;
+    }
+    listEl.innerHTML = data.items
+      .map((item) => {
+        const used = item.consumed_at_ms ? ' (использован)' : '';
+        return `
+          <div class="dev-otp-row">
+            <span>${escapeHtml(item.raw_email)}${used}</span>
+            <span class="dev-otp-code">${escapeHtml(item.dev_code)}</span>
+          </div>
+        `;
+      })
+      .join('');
+  } catch {
+    // ignore
+  }
+}
+
+document.getElementById('refresh-dev-otps-btn')?.addEventListener('click', loadDevOtps);
+
+document.getElementById('smtp-test-btn')?.addEventListener('click', async () => {
+  const toInput = document.getElementById('smtp-test-to');
+  const msgEl = document.getElementById('smtp-test-msg');
+  const btn = document.getElementById('smtp-test-btn');
+  const to = toInput?.value?.trim() || '';
+  if (!to) {
+    msgEl.style.color = '#fca5a5';
+    msgEl.textContent = 'Введите email получателя для проверки SMTP.';
+    return;
+  }
+  btn.disabled = true;
+  msgEl.style.color = '#cbd5e1';
+  msgEl.textContent = 'Отправка тестового письма...';
+  try {
+    const resp = await apiFetch('/api/admin/smtp/test', {
+      method: 'POST',
+      body: JSON.stringify({ to }),
+    });
+    if (resp?.ok) {
+      msgEl.style.color = '#4ade80';
+      msgEl.textContent = resp.message || 'Тестовое письмо отправлено ✓';
+    } else {
+      msgEl.style.color = '#fca5a5';
+      msgEl.textContent = resp?.error || 'Не удалось отправить тестовое письмо';
+    }
+  } catch {
+    msgEl.style.color = '#fca5a5';
+    msgEl.textContent = 'Ошибка соединения при проверке SMTP';
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 async function loadSettings() {
   const data = await apiFetch('/api/admin/settings');
   const s = data.settings;
@@ -651,10 +689,41 @@ async function loadSettings() {
   document.getElementById('set-rateLimitWindowSec').value = s.rateLimitWindowSec;
   document.getElementById('set-rateLimitMaxPerIp').value = s.rateLimitMaxPerIp;
   document.getElementById('set-rateLimitMaxPerSubnet').value = s.rateLimitMaxPerSubnet;
+  document.getElementById('set-strictCrossChecks').checked = s.strictCrossChecks !== false;
+  document.getElementById('set-autoDetectLocalExternalIp').checked = Boolean(s.autoDetectLocalExternalIp);
+  document.getElementById('set-enableEmailQualityCheck').checked = s.enableEmailQualityCheck !== false;
   document.getElementById('set-enableDnsMxCheck').checked = Boolean(s.enableDnsMxCheck);
+  document.getElementById('set-strictEmailDns').checked = Boolean(s.strictEmailDns);
   document.getElementById('set-trustProxyHeaders').checked = Boolean(s.trustProxyHeaders);
+
+  document.getElementById('set-requireEmailOtp').checked = Boolean(s.requireEmailOtp);
+  document.getElementById('set-smtpMode').value = s.smtpMode || 'smtp';
+  document.getElementById('set-smtpHost').value = s.smtpHost || '';
+  document.getElementById('set-smtpPort').value = s.smtpPort || 587;
+  document.getElementById('set-smtpSecure').checked = Boolean(s.smtpSecure);
+  document.getElementById('set-smtpUser').value = s.smtpUser || '';
+  document.getElementById('set-smtpPass').value = '';
+  document.getElementById('set-smtpFrom').value = s.smtpFrom || '';
+  const smtpHint = document.getElementById('smtp-pass-hint');
+  if (smtpHint) {
+    smtpHint.textContent = s.smtpPassConfigured ? 'Пароль SMTP сохранён (оставьте пустым, чтобы не менять)' : 'Пароль SMTP пока не задан';
+  }
+
+  document.getElementById('set-emailApiProvider').value = s.emailApiProvider || 'none';
+  document.getElementById('set-emailApiKey').value = '';
+  document.getElementById('set-emailApiCustomUrl').value = s.emailApiCustomUrl || '';
+  const emailApiHint = document.getElementById('email-api-key-hint');
+  if (emailApiHint) {
+    emailApiHint.textContent = s.emailApiKeyConfigured ? 'API-ключ сохранён (оставьте пустым, чтобы не менять)' : '';
+  }
+
   document.getElementById('set-geoApiProvider').value = s.geoApiProvider || 'none';
   document.getElementById('set-geoApiKey').value = s.geoApiKey || '';
+
+  syncSettingsVisibility();
+  if ((s.smtpMode || 'smtp') === 'dev_log') {
+    loadDevOtps();
+  }
 
   layersConfigList.innerHTML = layersMeta
     .map((l) => {
@@ -699,8 +768,23 @@ settingsForm.addEventListener('submit', async (e) => {
     rateLimitWindowSec: Number(document.getElementById('set-rateLimitWindowSec').value),
     rateLimitMaxPerIp: Number(document.getElementById('set-rateLimitMaxPerIp').value),
     rateLimitMaxPerSubnet: Number(document.getElementById('set-rateLimitMaxPerSubnet').value),
+    strictCrossChecks: document.getElementById('set-strictCrossChecks').checked,
+    autoDetectLocalExternalIp: document.getElementById('set-autoDetectLocalExternalIp').checked,
+    enableEmailQualityCheck: document.getElementById('set-enableEmailQualityCheck').checked,
     enableDnsMxCheck: document.getElementById('set-enableDnsMxCheck').checked,
+    strictEmailDns: document.getElementById('set-strictEmailDns').checked,
     trustProxyHeaders: document.getElementById('set-trustProxyHeaders').checked,
+    requireEmailOtp: document.getElementById('set-requireEmailOtp').checked,
+    smtpMode: document.getElementById('set-smtpMode').value,
+    smtpHost: document.getElementById('set-smtpHost').value,
+    smtpPort: Number(document.getElementById('set-smtpPort').value) || 587,
+    smtpSecure: document.getElementById('set-smtpSecure').checked,
+    smtpUser: document.getElementById('set-smtpUser').value,
+    smtpPass: document.getElementById('set-smtpPass').value,
+    smtpFrom: document.getElementById('set-smtpFrom').value,
+    emailApiProvider: document.getElementById('set-emailApiProvider').value,
+    emailApiKey: document.getElementById('set-emailApiKey').value,
+    emailApiCustomUrl: document.getElementById('set-emailApiCustomUrl').value,
     geoApiProvider: document.getElementById('set-geoApiProvider').value,
     geoApiKey: document.getElementById('set-geoApiKey').value,
     layers,
@@ -715,6 +799,22 @@ settingsForm.addEventListener('submit', async (e) => {
     if (resp?.settings) {
       document.getElementById('set-riskThreshold').value = resp.settings.riskThreshold;
       document.getElementById('set-flagThreshold').value = resp.settings.flagThreshold;
+      document.getElementById('set-smtpPass').value = '';
+      document.getElementById('set-emailApiKey').value = '';
+      const smtpHint = document.getElementById('smtp-pass-hint');
+      if (smtpHint) {
+        smtpHint.textContent = resp.settings.smtpPassConfigured
+          ? 'Пароль SMTP сохранён (оставьте пустым, чтобы не менять)'
+          : 'Пароль SMTP пока не задан';
+      }
+      const emailApiHint = document.getElementById('email-api-key-hint');
+      if (emailApiHint) {
+        emailApiHint.textContent = resp.settings.emailApiKeyConfigured
+          ? 'API-ключ сохранён (оставьте пустым, чтобы не менять)'
+          : '';
+      }
+      syncSettingsVisibility();
+      if (resp.settings.smtpMode === 'dev_log') loadDevOtps();
     }
 
     settingsSavedMsg.textContent = 'Настройки сохранены ✓';
@@ -736,6 +836,9 @@ async function refreshAll() {
   try {
     await Promise.all([loadStats(), loadAttempts()]);
     if (activeTab === 'graph') await loadGraph();
+    if (activeTab === 'settings' && document.getElementById('set-smtpMode')?.value === 'dev_log') {
+      await loadDevOtps();
+    }
   } catch {
     // auth handler already redirects to login if 401
   }

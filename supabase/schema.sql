@@ -65,6 +65,20 @@ CREATE TABLE IF NOT EXISTS public.admin_sessions (
   expires_at_ms BIGINT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS public.email_otps (
+  id TEXT PRIMARY KEY,
+  canonical_email TEXT NOT NULL,
+  raw_email TEXT NOT NULL,
+  code_hash TEXT NOT NULL,
+  dev_code TEXT,
+  ip TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at_ms BIGINT NOT NULL,
+  expires_at_ms BIGINT NOT NULL,
+  verified_at_ms BIGINT,
+  consumed_at_ms BIGINT
+);
+
 CREATE INDEX IF NOT EXISTS idx_votes_canonical_email ON public.votes(canonical_email);
 CREATE INDEX IF NOT EXISTS idx_votes_ip ON public.votes(ip);
 CREATE INDEX IF NOT EXISTS idx_votes_subnet ON public.votes(subnet);
@@ -76,6 +90,9 @@ CREATE INDEX IF NOT EXISTS idx_votes_prefix ON public.votes(email_prefix_pattern
 CREATE INDEX IF NOT EXISTS idx_graph_edges_source ON public.graph_edges(source);
 CREATE INDEX IF NOT EXISTS idx_graph_edges_target ON public.graph_edges(target);
 CREATE INDEX IF NOT EXISTS idx_graph_edges_vote_id ON public.graph_edges(vote_id);
+CREATE INDEX IF NOT EXISTS idx_email_otps_email ON public.email_otps(canonical_email);
+CREATE INDEX IF NOT EXISTS idx_email_otps_ip ON public.email_otps(ip);
+CREATE INDEX IF NOT EXISTS idx_email_otps_created ON public.email_otps(created_at_ms);
 
 -- Включаем RLS без публичных политик: доступ к таблицам имеет только серверный бэкенд
 -- через SUPABASE_SERVICE_ROLE_KEY / SUPABASE_SECRET_KEY (bypass RLS).
@@ -85,3 +102,4 @@ ALTER TABLE public.votes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.graph_nodes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.graph_edges ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.admin_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.email_otps ENABLE ROW LEVEL SECURITY;

@@ -90,7 +90,8 @@ h1 {
   margin-bottom: 0.45rem;
 }
 
-.field input[type="email"] {
+.field input[type="email"],
+.field input[type="text"] {
   width: 100%;
   padding: 0.85rem 1rem;
   font-size: 1rem;
@@ -102,9 +103,57 @@ h1 {
   transition: border-color 0.18s ease, box-shadow 0.18s ease, background-color 0.18s ease;
 }
 
-.field input[type="email"]:focus-visible {
+.field input[type="email"]:focus-visible,
+.field input[type="text"]:focus-visible {
   border-color: var(--primary);
   box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.28);
+}
+
+#otp-code {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 1.25rem;
+  letter-spacing: 0.35em;
+  text-align: center;
+  min-height: 48px;
+}
+
+.otp-step {
+  margin-bottom: 1rem;
+}
+
+.otp-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: -0.4rem;
+  margin-bottom: 0.5rem;
+}
+
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0.2rem 0;
+  color: #a5b4fc;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.link-btn:hover:not(:disabled) {
+  color: #c7d2fe;
+  text-decoration: underline;
+}
+
+.link-btn:disabled {
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.feedback.info {
+  background: rgba(99, 102, 241, 0.14);
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  color: #c7d2fe;
 }
 
 .error-msg {
@@ -182,6 +231,12 @@ h1 {
 
 .vote-btn.loading .btn-spinner {
   display: inline-block;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn-spinner {
+    animation-duration: 3s;
+  }
 }
 
 @keyframes spin {

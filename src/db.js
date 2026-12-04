@@ -102,6 +102,20 @@ export function initSqliteDatabase(dbPath) {
       expires_at_ms INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS email_otps (
+      id TEXT PRIMARY KEY,
+      canonical_email TEXT NOT NULL,
+      raw_email TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      dev_code TEXT,
+      ip TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL,
+      verified_at_ms INTEGER,
+      consumed_at_ms INTEGER
+    );
+
     CREATE INDEX IF NOT EXISTS idx_votes_canonical_email ON votes(canonical_email);
     CREATE INDEX IF NOT EXISTS idx_votes_ip ON votes(ip);
     CREATE INDEX IF NOT EXISTS idx_votes_subnet ON votes(subnet);
@@ -113,6 +127,9 @@ export function initSqliteDatabase(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_graph_edges_source ON graph_edges(source);
     CREATE INDEX IF NOT EXISTS idx_graph_edges_target ON graph_edges(target);
     CREATE INDEX IF NOT EXISTS idx_graph_edges_vote_id ON graph_edges(vote_id);
+    CREATE INDEX IF NOT EXISTS idx_email_otps_email ON email_otps(canonical_email);
+    CREATE INDEX IF NOT EXISTS idx_email_otps_ip ON email_otps(ip);
+    CREATE INDEX IF NOT EXISTS idx_email_otps_created ON email_otps(created_at_ms);
   `);
 
   const existing = db.prepare('SELECT value FROM settings WHERE key = ?').get('app_settings');
@@ -265,6 +282,84 @@ export function createDbRepo(db) {
         .all(ip);
     },
 
+    async findRecentVotesWithGeoByIpOrDevice({ ip, deviceHash }) {
+      const conds = [];
+      const params = [];
+      if (ip) {
+        conds.push('ip = ?');
+        params.push(ip);
+      }
+      if (deviceHash) {
+        conds.push('device_hash = ?');
+        params.push(deviceHash);
+      }
+      if (conds.length === 0) return [];
+      return db
+        .prepare(
+          `SELECT id, raw_email, canonical_email, ip, device_hash, telemetry_json, verdict, created_at
+           FROM votes WHERE ${conds.join(' OR ')} ORDER BY id DESC LIMIT 30`
+        )
+        .all(...params);
+    },
+
+    async insertEmailOtp({ id, canonicalEmail, rawEmail, codeHash, devCode = null, ip, createdAtMs, expiresAtMs }) {
+      db.prepare(
+        `INSERT INTO email_otps (id, canonical_email, raw_email, code_hash, dev_code, ip, attempts, created_at_ms, expires_at_ms, verified_at_ms, consumed_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL)`
+      ).run(id, canonicalEmail, rawEmail, codeHash, devCode, ip, createdAtMs, expiresAtMs);
+    },
+
+    async getEmailOtpById(id) {
+      if (!id) return null;
+      return db.prepare('SELECT * FROM email_otps WHERE id = ?').get(id) || null;
+    },
+
+    async incrementEmailOtpAttempts(id) {
+      db.prepare('UPDATE email_otps SET attempts = attempts + 1 WHERE id = ?').run(id);
+      const row = db.prepare('SELECT attempts FROM email_otps WHERE id = ?').get(id);
+      return Number(row?.attempts || 0);
+    },
+
+    async consumeEmailOtp(id, nowMs = Date.now()) {
+      const res = db
+        .prepare('UPDATE email_otps SET verified_at_ms = ?, consumed_at_ms = ? WHERE id = ? AND consumed_at_ms IS NULL')
+        .run(nowMs, nowMs, id);
+      return Number(res.changes || 0) > 0;
+    },
+
+    async countRecentEmailOtps({ canonicalEmail, ip, sinceMs }) {
+      const byEmailRow = canonicalEmail
+        ? db
+            .prepare('SELECT COUNT(*) AS cnt, MAX(created_at_ms) AS latest FROM email_otps WHERE canonical_email = ? AND created_at_ms >= ?')
+            .get(canonicalEmail, sinceMs)
+        : { cnt: 0, latest: null };
+      const byIpRow = ip
+        ? db.prepare('SELECT COUNT(*) AS cnt FROM email_otps WHERE ip = ? AND created_at_ms >= ?').get(ip, sinceMs)
+        : { cnt: 0 };
+      return {
+        byEmail: Number(byEmailRow?.cnt || 0),
+        byIp: Number(byIpRow?.cnt || 0),
+        latestEmailAtMs: byEmailRow?.latest ? Number(byEmailRow.latest) : null,
+      };
+    },
+
+    async listRecentDevOtps(limit = 10) {
+      const now = Date.now();
+      return db
+        .prepare(
+          `SELECT id, raw_email, canonical_email, dev_code, created_at_ms, expires_at_ms, consumed_at_ms
+           FROM email_otps
+           WHERE dev_code IS NOT NULL AND expires_at_ms >= ?
+           ORDER BY created_at_ms DESC LIMIT ?`
+        )
+        .all(now - 60_000, limit);
+    },
+
+    async pruneEmailOtps() {
+      const cutoff = Date.now() - 30 * 60 * 1000;
+      db.prepare('DELETE FROM email_otps WHERE expires_at_ms < ?').run(cutoff);
+    },
+
     async insertVote(vote) {
       const stmt = db.prepare(`
         INSERT INTO votes (
@@ -415,7 +510,7 @@ export function createDbRepo(db) {
     },
 
     async resetAllVoteData() {
-      db.exec('DELETE FROM graph_edges; DELETE FROM graph_nodes; DELETE FROM votes; DELETE FROM challenges;');
+      db.exec('DELETE FROM graph_edges; DELETE FROM graph_nodes; DELETE FROM votes; DELETE FROM challenges; DELETE FROM email_otps;');
     },
   };
 }
