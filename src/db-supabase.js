@@ -594,12 +594,17 @@ export function createSupabaseRepo({ supabaseUrl, supabaseKey, client } = {}) {
       return data ? hydrateVoteRow(data) : null;
     },
 
-    async reviewVote(id, { decision, note = '' }) {
+    async reviewVote(id, { decision, note } = {}) {
       const existing = await this.getVoteById(id);
       if (!existing) return null;
 
       const originalVerdict = existing.originalVerdict || existing.verdict;
-      const cleanNote = typeof note === 'string' && note.trim() ? note.trim().slice(0, 500) : null;
+      const cleanNote =
+        note === undefined
+          ? existing.reviewNote ?? null
+          : typeof note === 'string' && note.trim()
+            ? note.trim().slice(0, 500)
+            : null;
       const nowIso = new Date().toISOString();
 
       let nextVerdict = existing.verdict;
@@ -673,20 +678,22 @@ export function createSupabaseRepo({ supabaseUrl, supabaseKey, client } = {}) {
       unwrap(await supabase.from('votes').delete().eq('id', id), 'deleteVoteById.deleteVote');
 
       if (candidateNodes.length > 0) {
-        const inList = candidateNodes.map(quotePostgrest).join(',');
-        const { data: remainingEdges } = unwrap(
-          await supabase
-            .from('graph_edges')
-            .select('source, target')
-            .or(`source.in.(${inList}),target.in.(${inList})`),
-          'deleteVoteById.remainingEdges'
+        // Per-node .limit(1) check avoids PostgREST's default 1000-row cap truncating edges on high-degree hubs
+        const refChecks = await Promise.all(
+          candidateNodes.map(async (nid) => {
+            const q = quotePostgrest(nid);
+            const { data } = unwrap(
+              await supabase
+                .from('graph_edges')
+                .select('id')
+                .or(`source.eq.${q},target.eq.${q}`)
+                .limit(1),
+              'deleteVoteById.checkNodeRef'
+            );
+            return { nid, referenced: Array.isArray(data) && data.length > 0 };
+          })
         );
-        const stillReferenced = new Set();
-        for (const e of remainingEdges || []) {
-          if (e.source) stillReferenced.add(e.source);
-          if (e.target) stillReferenced.add(e.target);
-        }
-        const orphanIds = candidateNodes.filter((nid) => !stillReferenced.has(nid));
+        const orphanIds = refChecks.filter((c) => !c.referenced).map((c) => c.nid);
         if (orphanIds.length > 0) {
           unwrap(
             await supabase.from('graph_nodes').delete().in('id', orphanIds),

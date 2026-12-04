@@ -745,6 +745,122 @@ test('Supabase adapter supports manual review, single vote deletion with graph o
 
     const legacyStats = await legacyRepo.getStats();
     assert.equal(legacyStats.manuallyApproved, 1);
+
+    // Post-migration reset_pending with explicit empty note must NOT resurrect stale _manualReview.reviewedAt/reviewNote!
+    const { hydrateVoteRow } = await import('../src/db-helpers.js');
+    const migratedRow = {
+      id: 999,
+      created_at: new Date().toISOString(),
+      created_at_ms: Date.now(),
+      raw_email: 'migrated@example.com',
+      canonical_email: 'migrated@example.com',
+      email_domain: 'example.com',
+      email_prefix_pattern: null,
+      ip: '198.18.88.55',
+      subnet: '198.18.88.0/24',
+      device_hash: null,
+      canvas_hash: null,
+      webgl_hash: null,
+      audio_hash: null,
+      storage_token: null,
+      cookie_token: null,
+      verdict: 'manual_review',
+      user_visible_result: 'accepted',
+      risk_score: 30,
+      risk_threshold: 50,
+      primary_blocking_layer: null,
+      blocking_reason: 'test',
+      passed_layers: 5,
+      failed_layers: 1,
+      layer_results_json: '[]',
+      telemetry_json: JSON.stringify({
+        _manualReview: {
+          reviewStatus: 'approved',
+          reviewedAt: '2026-01-01T00:00:00.000Z',
+          reviewNote: 'Stale pre-migration note',
+          originalVerdict: 'manual_review',
+        },
+      }),
+      review_status: 'pending',
+      reviewed_at: null,
+      review_note: null,
+      original_verdict: 'manual_review',
+    };
+    const hydrated = hydrateVoteRow(migratedRow);
+    assert.equal(hydrated.reviewStatus, 'pending');
+    assert.equal(hydrated.reviewedAt, null);
+    assert.equal(hydrated.reviewNote, null);
+
+    // High-degree hub (>1000 edges) PostgREST default 1000-row cap regression test for deleteVoteById
+    const cappedClient = createMockSupabaseClient();
+    const origCappedFrom = cappedClient.from.bind(cappedClient);
+    cappedClient.from = (table) => {
+      const q = origCappedFrom(table);
+      const origThen = q.then.bind(q);
+      q.then = (resolve, reject) =>
+        origThen((res) => {
+          if (table === 'graph_edges' && Array.isArray(res?.data) && res.data.length > 1000) {
+            return resolve({ ...res, data: res.data.slice(0, 1000) });
+          }
+          return resolve(res);
+        }, reject);
+      return q;
+    };
+    const cappedRepo = createSupabaseRepo({ client: cappedClient });
+    const now = Date.now();
+    // Insert 1100 edges on a busy shared IP node so an unpaginated query would miss nodeB at row 1101
+    const bulkEdges = [];
+    for (let i = 0; i < 1100; i++) {
+      bulkEdges.push({ source: `email:bulk${i}@example.com`, target: 'ip:198.18.99.1', relation: 'uses_ip', voteId: 1000 + i, nowMs: now });
+    }
+    await cappedRepo.insertGraphEdges(bulkEdges);
+    await cappedRepo.upsertGraphNodes([
+      { id: 'email:victim@example.com', type: 'email', label: 'victim@example.com', nowMs: now },
+      { id: 'email:survivor@example.com', type: 'email', label: 'survivor@example.com', nowMs: now },
+      { id: 'ip:198.18.99.1', type: 'ip', label: '198.18.99.1', nowMs: now },
+      { id: 'device:shared_dev_cap', type: 'device', label: 'PC:shared_dev', nowMs: now },
+    ]);
+    const vVictim = await cappedRepo.insertVote({
+      createdAt: new Date(now).toISOString(),
+      createdAtMs: now,
+      rawEmail: 'victim@example.com',
+      canonicalEmail: 'victim@example.com',
+      emailDomain: 'example.com',
+      emailPrefixPattern: null,
+      ip: '198.18.99.1',
+      subnet: '198.18.99.0/24',
+      deviceHash: 'shared_dev_cap',
+      canvasHash: null,
+      webglHash: null,
+      audioHash: null,
+      storageToken: null,
+      cookieToken: null,
+      verdict: 'accepted',
+      originalVerdict: 'accepted',
+      reviewStatus: null,
+      reviewedAt: null,
+      reviewNote: null,
+      userVisibleResult: 'accepted',
+      riskScore: 0,
+      riskThreshold: 50,
+      primaryBlockingLayer: null,
+      blockingReason: null,
+      passedLayers: 6,
+      failedLayers: 0,
+      layerResults: [],
+      telemetry: {},
+    });
+    await cappedRepo.insertGraphEdges([
+      { source: 'email:victim@example.com', target: 'ip:198.18.99.1', relation: 'uses_ip', voteId: vVictim, nowMs: now },
+      { source: 'email:victim@example.com', target: 'device:shared_dev_cap', relation: 'uses_device', voteId: vVictim, nowMs: now },
+      // Survivor's edge sits AFTER 1100 bulk IP edges!
+      { source: 'email:survivor@example.com', target: 'device:shared_dev_cap', relation: 'uses_device', voteId: vVictim + 1, nowMs: now },
+    ]);
+    await cappedRepo.deleteVoteById(vVictim);
+    const cappedRemainingNodes = cappedClient.tables.graph_nodes.map((n) => n.id);
+    assert.ok(!cappedRemainingNodes.includes('email:victim@example.com'), 'Orphaned victim email node should be pruned');
+    assert.ok(cappedRemainingNodes.includes('device:shared_dev_cap'), 'Shared device node past row 1000 MUST NOT be deleted');
+    assert.ok(cappedRemainingNodes.includes('ip:198.18.99.1'), 'Shared busy IP node MUST NOT be deleted');
   } finally {
     await new Promise((resolve) => srv.server.close(resolve));
     await repo.close();

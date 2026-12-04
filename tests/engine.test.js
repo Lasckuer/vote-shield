@@ -990,3 +990,112 @@ test('Audit fixes across all 6 layers: Vercel headers, IPv6 /48, empty-screen FP
     await repo.close();
   }
 });
+
+test('Security hardening: Vercel edge headers resist CF/X-Geo spoofing, canvas-only collisions do not poison graph, whitespace FP & mobile UA spoofs caught, Yandex hyphen alias & IPv6 ULA accurate', async () => {
+  const { buildAdminGraphView } = await import('../src/engine/graph.js');
+  const { isLoopbackOrPrivate } = await import('../src/data/vpn-cidrs.js');
+  const repo = initDatabase(':memory:');
+  try {
+    const settings = await repo.saveSettings({ powDifficulty: 2, trustProxyHeaders: true });
+
+    // 1. On Vercel, forged CF-Connecting-IP / CF-IPCountry / X-Geo-Timezone MUST NOT override x-vercel-* headers!
+    const subSpoofVercel = await makeCleanSubmission(repo, {
+      ip: '198.18.93.10',
+      email: 'spoof.vercel@example.com',
+      headers: {
+        'x-vercel-id': 'dub1::xyz999',
+        'x-vercel-forwarded-for': '198.18.93.10',
+        'cf-connecting-ip': '8.8.8.8',
+        'x-vercel-ip-country': 'US',
+        'x-vercel-ip-timezone': 'America%2FNew_York',
+        'cf-ipcountry': 'RU',
+        'x-geo-timezone': 'Europe/Moscow',
+      },
+    });
+    const rSpoofVercel = await evaluateVoteAttempt({ ...subSpoofVercel, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(rSpoofVercel.ip, '198.18.93.10');
+    assert.equal(getCheck(rSpoofVercel, 'network', 'proxy_headers').status, 'warn');
+    assert.equal(getCheck(rSpoofVercel, 'geo_env', 'geo_tz_match').status, 'fail');
+
+    // 2. Two unrelated voters (e.g. two iPhone 15s) sharing ONLY canvasHash must NOT falsely link in Layer 6 graph or sharedHubs
+    const sharedIphoneCanvas = 'iphone15_identical_canvas_hash';
+    const subPhone1 = await makeCleanSubmission(repo, {
+      ip: '198.18.93.20',
+      email: 'iphone.owner1@example.com',
+      canvasHash: sharedIphoneCanvas,
+    });
+    const rPhone1 = await evaluateVoteAttempt({ ...subPhone1, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(rPhone1.verdict, 'accepted');
+
+    const subPhone2 = await makeCleanSubmission(repo, {
+      ip: '198.18.93.21',
+      email: 'iphone.owner2@example.com',
+      canvasHash: sharedIphoneCanvas,
+    });
+    const rPhone2 = await evaluateVoteAttempt({ ...subPhone2, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(getCheck(rPhone2, 'email_graph', 'relation_graph').status, 'pass');
+    assert.equal(rPhone2.verdict, 'accepted');
+    assert.equal(rPhone2.riskScore, 0);
+
+    const graphView = await buildAdminGraphView(repo);
+    assert.ok(!graphView.sharedHubs.some((h) => h.type === 'canvas'), 'Canvas nodes must not appear as unfocusable sharedHubs');
+
+    // 3. Whitespace-only canvasHash must NOT bypass Layer 2 fp_presence
+    const subBlankFp = await makeCleanSubmission(repo, {
+      ip: '198.18.93.30',
+      email: 'blank.canvas@example.com',
+      fingerprint: {
+        canvasHash: '     ',
+        webgl: { supported: false, vendor: null, renderer: null, hash: '  ' },
+        audioHash: '',
+        fontsHash: ' ',
+        screen: { width: 1920, height: 1080, colorDepth: 24, pixelRatio: 1 },
+        hardware: { cores: 8, memory: 16, platform: 'Win32' },
+        automation: { webdriver: false, botGlobals: [] },
+      },
+    });
+    const rBlankFp = await evaluateVoteAttempt({ ...subBlankFp, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(getCheck(rBlankFp, 'fingerprint', 'fp_presence').status, 'fail');
+    assert.equal(rBlankFp.canvasHash, null);
+
+    // 4. Spoofed Android & iPhone UAs with desktop Win32 platform are caught
+    const subAndroidSpoof = await makeCleanSubmission(repo, {
+      ip: '198.18.93.31',
+      email: 'android.spoof@example.com',
+      headers: {
+        'user-agent': 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+      },
+    });
+    const rAndroidSpoof = await evaluateVoteAttempt({ ...subAndroidSpoof, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.notEqual(getCheck(rAndroidSpoof, 'fingerprint', 'automation_headless').status, 'pass');
+
+    const subIosSpoof = await makeCleanSubmission(repo, {
+      ip: '198.18.93.32',
+      email: 'iphone.spoof@example.com',
+      headers: {
+        'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1',
+      },
+    });
+    const rIosSpoof = await evaluateVoteAttempt({ ...subIosSpoof, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.notEqual(getCheck(rIosSpoof, 'fingerprint', 'automation_headless').status, 'pass');
+
+    // 5. Yandex hyphen/dot alias equivalence catches duplicate vote
+    assert.equal(normalizeEmail('ivan-petrov@yandex.ru').canonicalEmail, 'ivan.petrov@yandex.ru');
+    assert.equal(normalizeEmail('ivan.petrov@ya.ru').canonicalEmail, 'ivan.petrov@yandex.ru');
+    const subYa1 = await makeCleanSubmission(repo, { ip: '198.18.94.40', email: 'sergey.orlov@yandex.ru' });
+    const rYa1 = await evaluateVoteAttempt({ ...subYa1, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(rYa1.verdict, 'accepted');
+    const subYa2 = await makeCleanSubmission(repo, { ip: '198.18.94.41', email: 'sergey-orlov@ya.ru' });
+    const rYa2 = await evaluateVoteAttempt({ ...subYa2, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
+    assert.equal(getCheck(rYa2, 'email_graph', 'canonical_duplicate').status, 'fail');
+    assert.equal(rYa2.verdict, 'silent_blocked');
+
+    // 6. IPv6 ULA / link-local precision
+    assert.equal(isLoopbackOrPrivate('fc00::1'), true);
+    assert.equal(isLoopbackOrPrivate('fd12:3456::1'), true);
+    assert.equal(isLoopbackOrPrivate('fe80::1'), true);
+    assert.equal(isLoopbackOrPrivate('fc0:1234::1'), false); // 0fc0::/16 is NOT fc00::/7
+  } finally {
+    await repo.close();
+  }
+});

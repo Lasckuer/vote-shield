@@ -92,6 +92,11 @@ export function normalizeEmail(rawEmail) {
     }
   }
 
+  // Yandex Mail treats dots and hyphens as equivalent aliases (ivan-petrov@yandex.ru === ivan.petrov@yandex.ru)
+  if (canonicalDomain === 'yandex.ru' && canonicalLocal.includes('-')) {
+    canonicalLocal = canonicalLocal.replace(/-/g, '.');
+  }
+
   if (!canonicalLocal) {
     return invalidResult;
   }

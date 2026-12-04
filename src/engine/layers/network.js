@@ -28,22 +28,30 @@ export function extractClientIp(req, trustProxyHeaders = true) {
         .map((s) => normalizeIp(s))
         .filter(Boolean);
     }
-    if (cfIp) {
-      ip = String(cfIp).trim();
-    } else if (vercelXff) {
-      // Unspoofable Vercel Edge client IP takes precedence over user-supplied X-Forwarded-For chains
+    let spoofedCfOnVercel = false;
+    if (vercelXff) {
+      // Unspoofable Vercel Edge client IP takes precedence over spoofable CF-Connecting-IP / X-Forwarded-For headers
       const vercelHops = String(vercelXff)
         .split(',')
         .map((s) => normalizeIp(s))
         .filter(Boolean);
       if (vercelHops.length > 0) {
         ip = vercelHops[0];
+        if (cfIp && normalizeIp(String(cfIp)) !== vercelHops[0]) {
+          spoofedCfOnVercel = true;
+        }
       }
       if (proxyHops.length === 0) proxyHops = vercelHops;
+    } else if (cfIp) {
+      ip = String(cfIp).trim();
     } else if (proxyHops.length > 0) {
       ip = proxyHops[0];
     } else if (realIp) {
       ip = String(realIp).trim();
+    }
+
+    if (spoofedCfOnVercel) {
+      proxyHops = [...proxyHops, normalizeIp(String(cfIp))];
     }
   }
 
@@ -172,6 +180,7 @@ async function queryExternalIpIntel(ip, settings, fetchFn = globalThis.fetch) {
       const res = await fetchFn(url, { signal: controller.signal });
       if (!res.ok) return null;
       const data = await res.json();
+      if (data?.bogon || data?.error) return null;
       return {
         provider: 'ipinfo',
         countryCode: data.country || null,

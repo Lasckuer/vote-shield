@@ -97,12 +97,12 @@ async function handleDeleteVoteDecision(action) {
   if (action === 'confirm') {
     try {
       const resp = await apiFetch(`/api/admin/attempts/${target.id}`, { method: 'DELETE' });
-      if (resp?.ok) {
-        if (attemptDialog.open) attemptDialog.close();
-        const inspector = document.getElementById('graph-node-inspector');
-        if (inspector) inspector.hidden = true;
-        await refreshAll();
+      if (resp?.ok && attemptDialog.open) {
+        attemptDialog.close();
       }
+      const inspector = document.getElementById('graph-node-inspector');
+      if (inspector) inspector.hidden = true;
+      await refreshAll();
     } catch {
       // handled by auth redirect or transient network issue
     }
@@ -139,10 +139,11 @@ function promptDeleteVote(id, rawEmail, { closeDetailAfter = false } = {}) {
   }
 }
 
-async function submitManualReview(id, decision, note = '', { reopenDetail = false } = {}) {
+async function submitManualReview(id, decision, note = undefined, { reopenDetail = false } = {}) {
+  const payload = note === undefined ? { decision } : { decision, note };
   const resp = await apiFetch(`/api/admin/attempts/${id}/review`, {
     method: 'POST',
-    body: JSON.stringify({ decision, note }),
+    body: JSON.stringify(payload),
   });
   if (resp?.ok) {
     await refreshAll();

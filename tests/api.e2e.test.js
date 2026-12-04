@@ -655,7 +655,7 @@ test('E2E Manual Review workflow (approve/reject/reset_pending) and Single Vote 
     assert.equal(statsAfterReject.stats.manualRejected, 1);
     assert.equal(statsAfterReject.stats.totalBlocked, 1);
 
-    // 4. Admin resets back to pending
+    // 4. Admin resets back to pending without passing note -> preserves existing note
     const resetReviewRes = await fetch(`${srv.url}/api/admin/attempts/${voteId}/review`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
@@ -665,6 +665,7 @@ test('E2E Manual Review workflow (approve/reject/reset_pending) and Single Vote 
     const resetReviewData = await resetReviewRes.json();
     assert.equal(resetReviewData.attempt.verdict, 'manual_review');
     assert.equal(resetReviewData.attempt.reviewStatus, 'pending');
+    assert.equal(resetReviewData.attempt.reviewNote, 'Подозрительный VPN');
 
     // Invalid decision returns 400
     const badDecision = await fetch(`${srv.url}/api/admin/attempts/${voteId}/review`, {

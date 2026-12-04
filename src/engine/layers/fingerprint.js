@@ -6,13 +6,20 @@ function sha256Short(input) {
   return crypto.createHash('sha256').update(String(input)).digest('hex').slice(0, 24);
 }
 
+function cleanSignalHash(val) {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return trimmed.length >= 4 ? trimmed.slice(0, 32) : null;
+}
+
 export function computeDeviceHashes(fp) {
   if (!fp || typeof fp !== 'object') {
-    return { deviceHash: null, canvasHash: null, webglHash: null, audioHash: null };
+    return { deviceHash: null, canvasHash: null, webglHash: null, audioHash: null, fontsHash: null };
   }
-  const canvasHash = fp.canvasHash ? String(fp.canvasHash).slice(0, 32) : null;
-  const webglHash = fp.webgl?.hash ? String(fp.webgl.hash).slice(0, 32) : null;
-  const audioHash = fp.audioHash ? String(fp.audioHash).slice(0, 32) : null;
+  const canvasHash = cleanSignalHash(fp.canvasHash);
+  const webglHash = cleanSignalHash(fp.webgl?.hash);
+  const audioHash = cleanSignalHash(fp.audioHash);
+  const fontsHash = cleanSignalHash(fp.fontsHash);
 
   // Composite device hash combines stable hardware/graphics/audio/font signals (survives incognito!)
   const stableParts = [
@@ -20,17 +27,17 @@ export function computeDeviceHashes(fp) {
     webglHash || '',
     fp.webgl?.renderer || '',
     audioHash || '',
-    fp.fontsHash || '',
+    fontsHash || '',
     fp.hardware?.cores ?? '',
     fp.hardware?.memory ?? '',
     fp.hardware?.platform || '',
     fp.screen ? `${fp.screen.width}x${fp.screen.height}x${fp.screen.colorDepth}@${fp.screen.pixelRatio}` : '',
   ].join('|');
 
-  const hasSignal = Boolean(canvasHash || webglHash || audioHash || fp.fontsHash || fp.screen?.width);
+  const hasSignal = Boolean(canvasHash || webglHash || audioHash || fontsHash || fp.screen?.width);
   const deviceHash = hasSignal ? sha256Short(stableParts) : null;
 
-  return { deviceHash, canvasHash, webglHash, audioHash };
+  return { deviceHash, canvasHash, webglHash, audioHash, fontsHash };
 }
 
 export async function runFingerprintLayer({ body, req, repo }) {
@@ -41,7 +48,7 @@ export async function runFingerprintLayer({ body, req, repo }) {
 
   // 1. Telemetry presence & completeness
   const hashes = computeDeviceHashes(fp);
-  const hasGraphicOrAudio = Boolean(hashes.canvasHash || hashes.webglHash || hashes.audioHash || fp?.fontsHash);
+  const hasGraphicOrAudio = Boolean(hashes.canvasHash || hashes.webglHash || hashes.audioHash || hashes.fontsHash);
   const hasValidScreen = Boolean(
     fp?.screen &&
       Number.isFinite(Number(fp.screen.width)) &&
@@ -120,7 +127,11 @@ export async function runFingerprintLayer({ body, req, repo }) {
     const plat = String(fp.hardware.platform).toLowerCase();
     if (/windows/i.test(ua) && (plat.includes('linux') || plat.includes('mac'))) {
       autoFlags.push(`Конфликт ОС: UA=Windows, platform=${fp.hardware.platform}`);
-    } else if (/mac os x|macintosh/i.test(ua) && (plat.includes('win') || plat.includes('linux'))) {
+    } else if (/iphone|ipad/i.test(ua) && (plat.includes('win') || plat.includes('linux'))) {
+      autoFlags.push(`Конфликт ОС: UA=iOS, platform=${fp.hardware.platform}`);
+    } else if (/android/i.test(ua) && (plat.includes('win') || plat.includes('mac'))) {
+      autoFlags.push(`Конфликт ОС: UA=Android, platform=${fp.hardware.platform}`);
+    } else if (/mac os x|macintosh/i.test(ua) && !/iphone|ipad/i.test(ua) && (plat.includes('win') || plat.includes('linux'))) {
       autoFlags.push(`Конфликт ОС: UA=macOS, platform=${fp.hardware.platform}`);
     } else if (/linux/i.test(ua) && !/android/i.test(ua) && (plat.includes('win') || plat.includes('mac'))) {
       autoFlags.push(`Конфликт ОС: UA=Linux, platform=${fp.hardware.platform}`);

@@ -20,7 +20,8 @@ export function createVoteRouter({
   const router = express.Router();
 
   function isHttpsRequest(req) {
-    return Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https');
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    return Boolean(req.secure || proto === 'https');
   }
 
   function ensureClientCookie(req, res) {

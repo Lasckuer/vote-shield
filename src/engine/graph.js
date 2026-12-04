@@ -45,8 +45,8 @@ export async function analyzeGraphCluster(repo, entities, currentCanonicalEmail)
     nodeVotes.get(e.target).add(e.vote_id);
   }
 
-  // Strong identity bridge nodes (email, ip, device, canvas, storage, cookie)
-  const strongTypes = new Set(['email', 'ip', 'device', 'canvas', 'storage', 'cookie']);
+  // Strong identity bridge nodes (exclude high-collision single canvas & broad subnet/pattern nodes)
+  const strongTypes = new Set(['email', 'ip', 'device', 'storage', 'cookie']);
   const seeds = entities.filter((ent) => strongTypes.has(ent.type) && adj.has(ent.id));
 
   const visited = new Set();
@@ -208,9 +208,9 @@ export async function buildAdminGraphView(repo) {
     };
   });
 
-  // Compute suspicious clusters (shared non-email nodes connected to >= 2 emails)
+  // Compute suspicious clusters (shared visible non-email nodes connected to >= 2 emails)
   const sharedHubs = enrichedNodes
-    .filter((n) => n.type !== 'email' && n.type !== 'subnet' && n.degree >= 2)
+    .filter((n) => n.type !== 'email' && n.type !== 'subnet' && n.type !== 'canvas' && n.degree >= 2)
     .sort((a, b) => b.degree - a.degree);
 
   return {

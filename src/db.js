@@ -509,12 +509,17 @@ export function createDbRepo(db) {
       return row ? hydrateVoteRow(row) : null;
     },
 
-    async reviewVote(id, { decision, note = '' }) {
+    async reviewVote(id, { decision, note } = {}) {
       const existing = db.prepare('SELECT * FROM votes WHERE id = ?').get(id);
       if (!existing) return null;
 
       const originalVerdict = existing.original_verdict || existing.verdict;
-      const cleanNote = typeof note === 'string' && note.trim() ? note.trim().slice(0, 500) : null;
+      const cleanNote =
+        note === undefined
+          ? existing.review_note ?? null
+          : typeof note === 'string' && note.trim()
+            ? note.trim().slice(0, 500)
+            : null;
       const nowIso = new Date().toISOString();
 
       let nextVerdict = existing.verdict;

@@ -118,7 +118,7 @@ export function isLoopbackOrPrivate(ip) {
     clean === '::' ||
     clean === '0.0.0.0' ||
     clean === 'localhost' ||
-    (clean.includes(':') && (clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')))
+    (clean.includes(':') && (/^fe[89ab][0-9a-f]:/.test(clean) || /^f[cd][0-9a-f]{2}:/.test(clean)))
   ) {
     return true;
   }

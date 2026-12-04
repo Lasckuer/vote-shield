@@ -142,7 +142,7 @@ async function getFontsFingerprint() {
     }
     return {
       count: detected.length,
-      hash: (await sha256Hex(detected.join(','))).slice(0, 24),
+      hash: detected.length > 0 ? (await sha256Hex(detected.join(','))).slice(0, 24) : null,
     };
   } catch {
     return { count: 0, hash: null };
@@ -176,6 +176,10 @@ function detectAutomationSignals() {
   try {
     const fnStr = Function.prototype.toString.call(HTMLCanvasElement.prototype.toDataURL);
     if (!fnStr.includes('[native code]')) tamperedPrototypes = true;
+    if (typeof WebGLRenderingContext !== 'undefined' && WebGLRenderingContext.prototype?.getParameter) {
+      const glStr = Function.prototype.toString.call(WebGLRenderingContext.prototype.getParameter);
+      if (!glStr.includes('[native code]')) tamperedPrototypes = true;
+    }
   } catch {
     tamperedPrototypes = true;
   }

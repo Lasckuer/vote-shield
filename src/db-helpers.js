@@ -31,10 +31,11 @@ export function hydrateVoteRow(row) {
     telemetry = {};
   }
   const fallbackReview = telemetry && typeof telemetry === 'object' ? telemetry._manualReview || null : null;
-  const reviewStatus = row.review_status ?? fallbackReview?.reviewStatus ?? null;
-  const reviewedAt = row.reviewed_at ?? fallbackReview?.reviewedAt ?? null;
-  const reviewNote = row.review_note ?? fallbackReview?.reviewNote ?? null;
-  const originalVerdict = row.original_verdict ?? fallbackReview?.originalVerdict ?? null;
+  const useFallbackReview = row.review_status == null && row.original_verdict == null && Boolean(fallbackReview);
+  const reviewStatus = useFallbackReview ? (fallbackReview.reviewStatus ?? null) : (row.review_status ?? null);
+  const reviewedAt = useFallbackReview ? (fallbackReview.reviewedAt ?? null) : (row.reviewed_at ?? null);
+  const reviewNote = useFallbackReview ? (fallbackReview.reviewNote ?? null) : (row.review_note ?? null);
+  const originalVerdict = useFallbackReview ? (fallbackReview.originalVerdict ?? null) : (row.original_verdict ?? null);
 
   return {
     id: Number(row.id),

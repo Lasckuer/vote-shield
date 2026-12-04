@@ -264,10 +264,10 @@ export async function runGeoEnvLayer({
     }
   };
   const proxyCountry = trustProxyHeaders
-    ? headers['cf-ipcountry'] || headers['x-vercel-ip-country'] || headers['x-geo-country'] || ''
+    ? headers['x-vercel-ip-country'] || headers['cf-ipcountry'] || headers['x-geo-country'] || ''
     : '';
   const proxyTimezone = trustProxyHeaders
-    ? decodeHeaderSafe(headers['x-geo-timezone'] || headers['x-vercel-ip-timezone'] || '')
+    ? decodeHeaderSafe(headers['x-vercel-ip-timezone'] || headers['x-geo-timezone'] || '')
     : '';
   const geoCountry = (externalIntel?.countryCode || proxyCountry).toString().trim().toUpperCase();
   const geoTimezone = decodeHeaderSafe(externalIntel?.timezone || proxyTimezone);

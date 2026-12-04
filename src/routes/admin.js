@@ -32,7 +32,8 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken, smtpDef
   const LOGIN_MAX_FAILURES = 10;
 
   function isHttpsRequest(req) {
-    return Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https');
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    return Boolean(req.secure || proto === 'https');
   }
 
   function getClientKey(req) {
@@ -201,7 +202,7 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken, smtpDef
           error: 'Укажите корректное решение ручной проверки: approve, reject или reset_pending.',
         });
       }
-      const note = typeof req.body?.note === 'string' ? req.body.note : '';
+      const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
       const updated = await repo.reviewVote(id, { decision, note });
       if (!updated) {
         return res.status(404).json({ ok: false, error: 'Запись не найдена' });
