@@ -3,7 +3,7 @@ import express from 'express';
 import { LAYERS } from '../config.js';
 import { buildAdminGraphView } from '../engine/graph.js';
 import { clearLocalExternalIpCache, extractClientIp } from '../engine/layers/network.js';
-import { clearEmailApiCache } from '../engine/emailVerifyApi.js';
+import { clearEmailApiCache, verifyEmailExternalApi } from '../engine/emailVerifyApi.js';
 import { resolveEffectiveSmtpConfig, sendTestSmtpEmail } from '../engine/emailOtp.js';
 import { normalizeEmail } from '../engine/layers/emailGraph.js';
 
@@ -25,7 +25,14 @@ function maskSettingsForAdmin(settings, smtpDefaults = {}) {
   };
 }
 
-export function createAdminRouter({ repo, adminPassword, autoAdminToken, smtpDefaults = {}, mailTransport = null }) {
+export function createAdminRouter({
+  repo,
+  adminPassword,
+  autoAdminToken,
+  smtpDefaults = {},
+  mailTransport = null,
+  fetchFn = globalThis.fetch,
+}) {
   const router = express.Router();
   const loginFailures = new Map(); // ip -> timestamps[]
   const LOGIN_WINDOW_MS = 5 * 60 * 1000;
@@ -320,7 +327,7 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken, smtpDef
         sanitized.geoApiKey = input.geoApiKey.trim().slice(0, 200);
         clearLocalExternalIpCache();
       }
-      if (['none', 'abstract', 'kickbox', 'zerobounce', 'custom'].includes(input.emailApiProvider)) {
+      if (['none', 'abstract', 'abstract_reputation', 'kickbox', 'zerobounce', 'custom'].includes(input.emailApiProvider)) {
         sanitized.emailApiProvider = input.emailApiProvider;
         clearEmailApiCache();
       }
@@ -333,10 +340,14 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken, smtpDef
       }
       if (typeof input.emailApiCustomUrl === 'string') {
         const u = input.emailApiCustomUrl.trim().slice(0, 300);
-        if (!u || /^https?:\/\//i.test(u)) {
-          sanitized.emailApiCustomUrl = u;
-          clearEmailApiCache();
+        if (u && !/^https?:\/\//i.test(u)) {
+          return res.status(400).json({
+            ok: false,
+            error: 'Custom Email-API URL должен начинаться с https:// или http://',
+          });
         }
+        sanitized.emailApiCustomUrl = u;
+        clearEmailApiCache();
       }
       if (typeof input.requireEmailOtp === 'boolean') {
         sanitized.requireEmailOtp = input.requireEmailOtp;
@@ -434,6 +445,55 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken, smtpDef
           error: `Ошибка SMTP: ${err?.message || 'не удалось подключиться к серверу'}`,
         });
       }
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  router.post('/email-api/test', requireAdmin, async (req, res, next) => {
+    try {
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+      const parsed = normalizeEmail(email);
+      if (!parsed.valid) {
+        return res.status(400).json({ ok: false, error: 'Укажите корректный email для проверки внешнего Email-API.' });
+      }
+      const savedSettings = await repo.getSettings({ bypassCache: true });
+      const draft = req.body?.emailApiConfig && typeof req.body.emailApiConfig === 'object' ? req.body.emailApiConfig : null;
+      const effectiveSettings = { ...savedSettings };
+      if (draft) {
+        if (['none', 'abstract', 'abstract_reputation', 'kickbox', 'zerobounce', 'custom'].includes(draft.emailApiProvider)) {
+          effectiveSettings.emailApiProvider = draft.emailApiProvider;
+        }
+        if (typeof draft.emailApiKey === 'string' && draft.emailApiKey.trim()) {
+          effectiveSettings.emailApiKey = draft.emailApiKey.trim().slice(0, 250);
+        }
+        if (typeof draft.emailApiCustomUrl === 'string') {
+          const u = draft.emailApiCustomUrl.trim().slice(0, 300);
+          if (u && !/^https?:\/\//i.test(u)) {
+            return res.status(400).json({
+              ok: false,
+              error: 'Custom Email-API URL должен начинаться с https:// или http://',
+            });
+          }
+          effectiveSettings.emailApiCustomUrl = u;
+        }
+      }
+      const started = Date.now();
+      const result = await verifyEmailExternalApi(parsed.rawEmail, effectiveSettings, {
+        fetchFn,
+        bypassCache: true,
+      });
+      const durationMs = Date.now() - started;
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({
+        ok: result.status !== 'unverified',
+        status: result.status,
+        score: result.score,
+        provider: result.provider,
+        detail: result.detail,
+        evidence: result.evidence,
+        durationMs,
+      });
     } catch (err) {
       return next(err);
     }

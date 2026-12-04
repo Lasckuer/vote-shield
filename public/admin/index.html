@@ -127,6 +127,7 @@
               <p class="panel-sub">Нажмите «Разбор» на любой строке, чтобы увидеть пройденные и проваленные проверки всех 6 слоёв</p>
             </div>
             <div class="filters">
+              <button type="button" id="open-compare-btn" class="btn btn-outline btn-sm">⇄ Сравнить почты</button>
               <select id="filter-verdict" aria-label="Фильтр по вердикту">
                 <option value="all">Все вердикты</option>
                 <option value="manual_review">На ручной проверке</option>
@@ -151,11 +152,20 @@
             </div>
           </div>
 
+          <div id="compare-selection-bar" class="compare-selection-bar" hidden>
+            <div id="compare-selection-text" class="compare-selection-text"></div>
+            <div class="compare-selection-actions">
+              <button type="button" id="compare-selected-btn" class="btn btn-primary btn-sm">⇄ Сравнить выбранные</button>
+              <button type="button" id="compare-clear-btn" class="btn btn-ghost btn-sm">Сбросить</button>
+            </div>
+          </div>
+
           <div tabindex="0" role="region" aria-labelledby="attempts-table-caption" class="table-wrapper">
             <table class="attempts-table">
               <caption class="visually-hidden">Журнал попыток голосования и результаты 6 слоёв защиты</caption>
               <thead>
                 <tr>
+                  <th class="col-select" aria-label="Выбор для сравнения">⇄</th>
                   <th>Попытка / Email</th>
                   <th>IP / Подсеть</th>
                   <th>Вердикт</th>
@@ -167,7 +177,7 @@
               </thead>
               <tbody id="attempts-tbody">
                 <tr>
-                  <td colspan="7" class="empty-cell">Пока нет попыток голосования. Откройте страницу голосования и отправьте первый голос.</td>
+                  <td colspan="8" class="empty-cell">Пока нет попыток голосования. Откройте страницу голосования и отправьте первый голос.</td>
                 </tr>
               </tbody>
             </table>
@@ -197,6 +207,7 @@
             <div class="graph-toolbar">
               <input type="search" id="graph-search" class="graph-search-input" placeholder="Поиск узла (email, IP, ПК)..." aria-label="Поиск узла в графе">
               <div class="graph-toolbar-actions">
+                <button type="button" id="graph-shuffle-btn" class="btn btn-secondary btn-sm" title="Перемешать расположение узлов">🎲 Перемешать</button>
                 <button type="button" id="graph-pause-btn" class="btn btn-secondary btn-sm">⏸ Пауза физики</button>
                 <button type="button" id="graph-zoom-out" class="btn btn-secondary btn-sm" aria-label="Отдалить граф">−</button>
                 <button type="button" id="graph-zoom-in" class="btn btn-secondary btn-sm" aria-label="Приблизить граф">+</button>
@@ -205,20 +216,20 @@
                   <summary class="btn btn-outline btn-sm">⚙ Физика</summary>
                   <div class="physics-popover">
                     <div class="physics-slider-row">
-                      <label for="phys-repulsion">Отталкивание <span id="phys-repulsion-val">2800</span></label>
-                      <input type="range" id="phys-repulsion" min="600" max="7000" step="100" value="2800">
+                      <label for="phys-repulsion">Отталкивание <span id="phys-repulsion-val">3400</span></label>
+                      <input type="range" id="phys-repulsion" min="600" max="8000" step="100" value="3400">
                     </div>
                     <div class="physics-slider-row">
-                      <label for="phys-link-force">Сила связей <span id="phys-link-force-val">0.045</span></label>
-                      <input type="range" id="phys-link-force" min="10" max="140" step="5" value="45">
+                      <label for="phys-link-force">Сила связей <span id="phys-link-force-val">0.032</span></label>
+                      <input type="range" id="phys-link-force" min="8" max="120" step="2" value="32">
                     </div>
                     <div class="physics-slider-row">
-                      <label for="phys-link-dist">Длина связей <span id="phys-link-dist-val">115</span></label>
-                      <input type="range" id="phys-link-dist" min="50" max="240" step="5" value="115">
+                      <label for="phys-link-dist">Длина связей <span id="phys-link-dist-val">135</span></label>
+                      <input type="range" id="phys-link-dist" min="60" max="260" step="5" value="135">
                     </div>
                     <div class="physics-slider-row">
-                      <label for="phys-center-force">Гравитация к центру <span id="phys-center-force-val">0.014</span></label>
-                      <input type="range" id="phys-center-force" min="2" max="50" step="2" value="14">
+                      <label for="phys-center-force">Гравитация к центру <span id="phys-center-force-val">0.012</span></label>
+                      <input type="range" id="phys-center-force" min="2" max="50" step="2" value="12">
                     </div>
                     <button type="button" id="graph-reset-physics" class="btn btn-ghost btn-sm full-width">Сбросить физику и пины</button>
                   </div>
@@ -399,7 +410,7 @@
                 <label for="set-emailApiProvider">Провайдер Email-API</label>
                 <select id="set-emailApiProvider">
                   <option value="none">Отключено</option>
-                  <option value="abstract">AbstractAPI Email Validation</option>
+                  <option value="abstract">AbstractAPI (Email Validation / Reputation)</option>
                   <option value="kickbox">Kickbox</option>
                   <option value="zerobounce">ZeroBounce</option>
                   <option value="custom">Свой JSON-эндпоинт (Custom URL)</option>
@@ -412,9 +423,14 @@
               </div>
             </div>
             <div class="form-row" id="email-api-custom-wrap" hidden>
-              <label for="set-emailApiCustomUrl">Custom Email-API URL (будет добавлен параметр ?email=...)</label>
+              <label for="set-emailApiCustomUrl">Custom Email-API URL (можно использовать {email} и {api_key})</label>
               <input type="text" id="set-emailApiCustomUrl" placeholder="https://api.example.com/verify-email">
             </div>
+            <div class="smtp-test-row">
+              <input type="email" id="email-api-test-email" placeholder="Email для проверки внешнего API...">
+              <button type="button" id="email-api-test-btn" class="btn btn-outline btn-sm">Проверить API</button>
+            </div>
+            <div id="email-api-test-msg" class="saved-msg" role="status" aria-live="polite" style="margin-top:0.35rem;"></div>
 
             <hr class="divider">
             <h3>Внешний GeoIP / IP-Intel API (опционально)</h3>
@@ -459,11 +475,14 @@
     </main>
   </div>
 
-  <!-- Native Modal Dialog: Attempt Forensic Inspector -->
+  <!-- Native Modal Dialog: Attempt Forensic Inspector (Minimalist) -->
   <dialog id="attempt-dialog" closedby="any" aria-labelledby="dialog-title" class="detail-dialog">
     <div class="dialog-header">
-      <div>
-        <h1 id="dialog-title">Детальный разбор попытки</h1>
+      <div class="dialog-header-main">
+        <div class="dialog-title-row">
+          <h1 id="dialog-title">Разбор попытки</h1>
+          <div id="dialog-badges" class="dialog-badges"></div>
+        </div>
         <p id="dialog-subtitle" class="panel-sub"></p>
       </div>
       <form method="dialog">
@@ -471,6 +490,20 @@
       </form>
     </div>
     <div id="dialog-body" class="dialog-body"></div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Email Comparison -->
+  <dialog id="compare-dialog" closedby="any" aria-labelledby="compare-dialog-title" class="detail-dialog compare-dialog">
+    <div class="dialog-header">
+      <div class="dialog-header-main">
+        <h1 id="compare-dialog-title">Сравнение почт</h1>
+        <p class="panel-sub">Сопоставление IP, отпечатка ПК, хранилищ и проверок двух попыток</p>
+      </div>
+      <form method="dialog">
+        <button type="submit" value="close" class="btn btn-ghost" aria-label="Закрыть окно">✕</button>
+      </form>
+    </div>
+    <div id="compare-dialog-body" class="dialog-body"></div>
   </dialog>
 
   <!-- Native Modal Dialog: Confirm Reset -->

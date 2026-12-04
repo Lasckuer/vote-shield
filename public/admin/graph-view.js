@@ -1,10 +1,18 @@
 // Obsidian-style interactive force-directed physics relation graph (HiDPI Canvas)
+import {
+  DEFAULT_PHYSICS,
+  createEdgePhysicsProps,
+  createNodePhysicsProps,
+  scatterNodes,
+  stepForcePhysics,
+} from './graph-physics.js';
 
 export function createObsidianGraph({
   canvas,
   emptyOverlay,
   searchInput,
   pauseBtn,
+  shuffleBtn,
   zoomInBtn,
   zoomOutBtn,
   fitBtn,
@@ -16,12 +24,6 @@ export function createObsidianGraph({
   const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches || false;
 
   // Physics parameters (Obsidian-style live tunable)
-  const DEFAULT_PHYSICS = {
-    repulsion: 2800,
-    linkForce: 0.045,
-    linkDistance: 115,
-    centerForce: 0.014,
-  };
   const physics = { ...DEFAULT_PHYSICS };
 
   // Camera state (world -> screen: sx = wx * scale + panX)
@@ -161,98 +163,7 @@ export function createObsidianGraph({
   }
 
   function stepPhysics(steps = 1) {
-    const count = nodes.length;
-    if (count === 0) return;
-
-    for (let s = 0; s < steps; s++) {
-      // 1. Pairwise repulsion (Coulomb-like with soft core)
-      const rep = physics.repulsion;
-      for (let i = 0; i < count; i++) {
-        const a = nodes[i];
-        for (let j = i + 1; j < count; j++) {
-          const b = nodes[j];
-          let dx = a.x - b.x;
-          let dy = a.y - b.y;
-          let distSq = dx * dx + dy * dy;
-          if (distSq < 1) {
-            dx = (Math.random() - 0.5) * 2;
-            dy = (Math.random() - 0.5) * 2;
-            distSq = dx * dx + dy * dy || 1;
-          }
-          const dist = Math.sqrt(distSq);
-          // Clamp max repulsion radius for performance and neat island separation
-          if (dist > 650) continue;
-          const force = (rep / (distSq + 180)) * alpha;
-          const fx = (dx / dist) * force;
-          const fy = (dy / dist) * force;
-          if (a !== draggedNode && !a.pinned) {
-            a.vx += fx;
-            a.vy += fy;
-          }
-          if (b !== draggedNode && !b.pinned) {
-            b.vx -= fx;
-            b.vy -= fy;
-          }
-        }
-      }
-
-      // 2. Hooke's law spring attraction along edges
-      const kLink = physics.linkForce;
-      const idealDist = physics.linkDistance;
-      for (let i = 0; i < edges.length; i++) {
-        const e = edges[i];
-        const a = e.sourceNode;
-        const b = e.targetNode;
-        if (!a || !b) continue;
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const dist = Math.hypot(dx, dy) || 0.001;
-        const weightBoost = 1 + Math.min(1.2, (e.weight - 1) * 0.25);
-        const displacement = dist - idealDist;
-        const force = displacement * kLink * weightBoost * (draggedNode ? 1.15 : Math.max(0.35, alpha));
-        const fx = (dx / dist) * force;
-        const fy = (dy / dist) * force;
-        if (a !== draggedNode && !a.pinned) {
-          a.vx += fx;
-          a.vy += fy;
-        }
-        if (b !== draggedNode && !b.pinned) {
-          b.vx -= fx;
-          b.vy -= fy;
-        }
-      }
-
-      // 3. Gentle center gravity + velocity integration with damping
-      const cForce = physics.centerForce;
-      const damping = 0.82;
-      const maxSpeed = 28;
-      for (let i = 0; i < count; i++) {
-        const n = nodes[i];
-        if (n === draggedNode || n.pinned) {
-          n.vx = 0;
-          n.vy = 0;
-          continue;
-        }
-        n.vx += -n.x * cForce * Math.max(0.25, alpha);
-        n.vy += -n.y * cForce * Math.max(0.25, alpha);
-        n.vx *= damping;
-        n.vy *= damping;
-        const spd = Math.hypot(n.vx, n.vy);
-        if (spd > maxSpeed) {
-          n.vx = (n.vx / spd) * maxSpeed;
-          n.vy = (n.vy / spd) * maxSpeed;
-        }
-        n.x += n.vx;
-        n.y += n.vy;
-      }
-
-      // Cool down gradually unless a node is actively being dragged
-      if (!draggedNode) {
-        alpha = Math.max(0.02, alpha * 0.992);
-      } else {
-        alpha = Math.max(alpha, 0.55);
-      }
-    }
+    alpha = stepForcePhysics(nodes, edges, physics, { alpha, draggedNode, steps });
   }
 
   function updateCameraAnimation() {
@@ -660,6 +571,21 @@ export function createObsidianGraph({
     });
   }
 
+  if (shuffleBtn) {
+    shuffleBtn.addEventListener('click', () => {
+      if (nodes.length === 0) return;
+      scatterNodes(nodes, Date.now());
+      if (paused) {
+        paused = false;
+        syncPauseButton();
+      }
+      alpha = 1.0;
+      stepPhysics(18);
+      fitToView(true);
+      reheat(0.95);
+    });
+  }
+
   if (zoomInBtn) zoomInBtn.addEventListener('click', () => zoomAt(1.25));
   if (zoomOutBtn) zoomOutBtn.addEventListener('click', () => zoomAt(0.8));
   if (fitBtn) fitBtn.addEventListener('click', () => fitToView(true));
@@ -716,11 +642,15 @@ export function createObsidianGraph({
       if (sliders.centerForce) sliders.centerForce.value = String(Math.round(DEFAULT_PHYSICS.centerForce * 1000));
       if (sliders.centerForceVal) sliders.centerForceVal.textContent = DEFAULT_PHYSICS.centerForce.toFixed(3);
       for (const n of nodes) n.pinned = false;
+      scatterNodes(nodes, Date.now());
       if (selectedNodeId && nodeById.has(selectedNodeId)) {
         selectNode(nodeById.get(selectedNodeId));
       }
       paused = false;
       syncPauseButton();
+      alpha = 1.0;
+      stepPhysics(18);
+      fitToView(true);
       reheat(1.0);
     });
   }
@@ -766,7 +696,7 @@ export function createObsidianGraph({
     const prevMap = nodeById;
     const isFresh = prevMap.size === 0;
 
-    const nextNodes = visibleRaw.map((raw, idx) => {
+    const nextNodes = visibleRaw.map((raw) => {
       const existing = prevMap.get(raw.id);
       const r = nodeRadius(raw);
       if (existing) {
@@ -774,16 +704,11 @@ export function createObsidianGraph({
         Object.assign(existing, raw, { r });
         return existing;
       }
-      // Deterministic spiral spawn so new nodes emerge smoothly around center
-      const angle = idx * 2.3999632; // golden angle
-      const radius = raw.type === 'email' ? 120 + Math.sqrt(idx) * 28 : 65 + Math.sqrt(idx) * 20;
+      const physProps = createNodePhysicsProps(raw, visibleRaw.length);
       return {
         ...raw,
         r,
-        x: Math.cos(angle) * radius,
-        y: Math.sin(angle) * radius,
-        vx: 0,
-        vy: 0,
+        ...physProps,
         pinned: false,
       };
     });
@@ -803,7 +728,7 @@ export function createObsidianGraph({
         if (!s || !t) return null;
         nextAdj.get(s.id).add(t.id);
         nextAdj.get(t.id).add(s.id);
-        return { ...e, sourceNode: s, targetNode: t };
+        return { ...e, ...createEdgePhysicsProps(e), sourceNode: s, targetNode: t };
       })
       .filter(Boolean);
 
@@ -815,8 +740,9 @@ export function createObsidianGraph({
           const placed = neighbors.map((id) => prevMap.get(id)).find(Boolean);
           if (placed) {
             const a = Math.random() * Math.PI * 2;
-            n.x = placed.x + Math.cos(a) * 65;
-            n.y = placed.y + Math.sin(a) * 65;
+            const d = 80 + Math.random() * 55;
+            n.x = placed.x + Math.cos(a) * d;
+            n.y = placed.y + Math.sin(a) * d;
           }
         }
       }
@@ -830,9 +756,9 @@ export function createObsidianGraph({
     resize();
 
     if (isFresh) {
-      // Pre-settle a bit so the initial frame looks cohesive while still breathing dynamically
+      // Pre-settle a bit so the initial frame looks organic while still breathing dynamically
       alpha = 1.0;
-      stepPhysics(reducedMotion ? 90 : 28);
+      stepPhysics(reducedMotion ? 110 : 38);
       fitToView(false);
       draw();
       if (!reducedMotion) {

@@ -1099,3 +1099,289 @@ test('Security hardening: Vercel edge headers resist CF/X-Geo spoofing, canvas-o
     await repo.close();
   }
 });
+
+test('External Email-API adapter: AbstractAPI Reputation fallback, ZeroBounce ip_address param & error surfacing, Kickbox & Custom templates', async () => {
+  const { verifyEmailExternalApi, clearEmailApiCache } = await import('../src/engine/emailVerifyApi.js');
+  clearEmailApiCache();
+
+  // 1. AbstractAPI falls back to Email Reputation API when Email Validation returns 401
+  const abstractUrls = [];
+  const abstractRes = await verifyEmailExternalApi(
+    'real.user@gmail.com',
+    { emailApiProvider: 'abstract', emailApiKey: 'abs-rep-key-secret' },
+    {
+      fetchFn: async (url) => {
+        abstractUrls.push(url);
+        if (url.includes('emailvalidation.abstractapi.com')) {
+          return {
+            ok: false,
+            status: 401,
+            text: async () => JSON.stringify({ error: { message: 'Invalid API key for Email Validation' } }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              email_address: 'real.user@gmail.com',
+              email_deliverability: { status: 'deliverable', status_detail: 'valid_email', is_smtp_valid: true },
+              email_quality: { is_disposable: false, is_catchall: false, score: 0.92 },
+              email_risk: { address_risk_status: 'low' },
+            }),
+        };
+      },
+    }
+  );
+  assert.equal(abstractUrls.length, 2);
+  assert.ok(abstractUrls[0].includes('emailvalidation.abstractapi.com'));
+  assert.ok(abstractUrls[1].includes('emailreputation.abstractapi.com'));
+  assert.equal(abstractRes.status, 'pass');
+  assert.equal(abstractRes.evidence.endpointVariant, 'abstract_reputation');
+
+  // AbstractAPI Email Reputation catches undeliverable address
+  const abstractBad = await verifyEmailExternalApi(
+    'ghost.user@gmail.com',
+    { emailApiProvider: 'abstract', emailApiKey: 'abs-rep-key-secret' },
+    {
+      fetchFn: async (url) => {
+        if (url.includes('emailvalidation.abstractapi.com')) {
+          return { ok: false, status: 401, text: async () => '{}' };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              email_deliverability: { status: 'undeliverable', status_detail: 'mailbox_not_found', is_smtp_valid: false },
+              email_quality: { is_disposable: false },
+            }),
+        };
+      },
+    }
+  );
+  assert.equal(abstractBad.status, 'fail');
+  assert.equal(abstractBad.score, 55);
+
+  // 2. ZeroBounce includes required &ip_address= param and surfaces HTTP-200 JSON errors cleanly without leaking API key
+  let zbUrl = '';
+  const zbErr = await verifyEmailExternalApi(
+    'check@example.com',
+    { emailApiProvider: 'zerobounce', emailApiKey: 'zb-secret-9999' },
+    {
+      fetchFn: async (url) => {
+        zbUrl = url;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ error: 'Invalid API Key zb-secret-9999 or out of credits' }),
+        };
+      },
+    }
+  );
+  assert.ok(zbUrl.includes('&ip_address='), 'ZeroBounce URL must explicitly include &ip_address=');
+  assert.equal(zbErr.status, 'unverified');
+  assert.ok(zbErr.detail.includes('out of credits'));
+  assert.ok(!zbErr.detail.includes('zb-secret-9999'), 'API key must never be leaked in error details');
+
+  // 3. Kickbox surfaces success:false message
+  const kbErr = await verifyEmailExternalApi(
+    'check@example.com',
+    { emailApiProvider: 'kickbox', emailApiKey: 'kb-key-123' },
+    {
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ success: false, message: 'Insufficient balance' }),
+      }),
+    }
+  );
+  assert.equal(kbErr.status, 'unverified');
+  assert.ok(kbErr.detail.includes('Insufficient balance'));
+
+  // 4. Custom URL supports {email} and {api_key} templates AND plain-text responses
+  let customSeenUrl = '';
+  let customHeaders = null;
+  const customRes = await verifyEmailExternalApi(
+    'user+1@example.org',
+    {
+      emailApiProvider: 'custom',
+      emailApiKey: 'my-token',
+      emailApiCustomUrl: 'https://verify.example.test/check?key={api_key}&addr={email}',
+    },
+    {
+      fetchFn: async (url, opts) => {
+        customSeenUrl = url;
+        customHeaders = opts.headers;
+        return { ok: true, status: 200, text: async () => 'invalid' };
+      },
+    }
+  );
+  assert.equal(customSeenUrl, 'https://verify.example.test/check?key=my-token&addr=user%2B1%40example.org');
+  assert.equal(customHeaders.Authorization, undefined);
+  assert.equal(customRes.status, 'fail');
+});
+
+test('Obsidian graph physics breaks K4,4 bipartite collinear degeneracy and preserves pinned nodes on scatter', async () => {
+  const {
+    DEFAULT_PHYSICS,
+    createNodePhysicsProps,
+    createEdgePhysicsProps,
+    scatterNodes,
+    stepForcePhysics,
+  } = await import('../public/admin/graph-physics.js');
+
+  const rawNodes = [
+    { id: 'email:a1@gmail.com', type: 'email', degree: 4, r: 12 },
+    { id: 'email:a2@gmail.com', type: 'email', degree: 5, r: 13 },
+    { id: 'email:a3@gmail.com', type: 'email', degree: 4, r: 12 },
+    { id: 'email:a4@gmail.com', type: 'email', degree: 4, r: 12 },
+    { id: 'ip:188.134.90.115', type: 'ip', degree: 4, r: 12 },
+    { id: 'device:4a31e0f4fe', type: 'device', degree: 4, r: 12 },
+    { id: 'storage:4210fb191b', type: 'storage', degree: 4, r: 12 },
+    { id: 'cookie:2f503d0fb1', type: 'cookie', degree: 4, r: 12 },
+    { id: 'pattern:a*@gmail.com', type: 'pattern', degree: 1, r: 7 },
+  ];
+
+  const nodes = rawNodes.map((n) => ({ ...n, ...createNodePhysicsProps(n, rawNodes.length), pinned: false }));
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const rawEdges = [];
+  for (const e of rawNodes.slice(0, 4)) {
+    for (const h of rawNodes.slice(4, 8)) {
+      rawEdges.push({ source: e.id, target: h.id, relation: `uses_${h.type}`, weight: 1 });
+    }
+  }
+  rawEdges.push({ source: rawNodes[1].id, target: rawNodes[8].id, relation: 'uses_pattern', weight: 1 });
+  const edges = rawEdges.map((e) => ({
+    ...e,
+    ...createEdgePhysicsProps(e),
+    sourceNode: byId.get(e.source),
+    targetNode: byId.get(e.target),
+  }));
+
+  stepForcePhysics(nodes, edges, DEFAULT_PHYSICS, { alpha: 1.0, steps: 600 });
+
+  const spreadRatio = (pts) => {
+    const mx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
+    const my = pts.reduce((s, p) => s + p.y, 0) / pts.length;
+    let sxx = 0;
+    let syy = 0;
+    let sxy = 0;
+    for (const p of pts) {
+      const dx = p.x - mx;
+      const dy = p.y - my;
+      sxx += dx * dx;
+      syy += dy * dy;
+      sxy += dx * dy;
+    }
+    const tr = sxx + syy;
+    const det = sxx * syy - sxy * sxy;
+    const disc = Math.sqrt(Math.max(0, (tr * tr) / 4 - det));
+    const l1 = tr / 2 + disc;
+    const l2 = Math.max(0, tr / 2 - disc);
+    return Math.sqrt(l2 / Math.max(1e-9, l1));
+  };
+
+  let minDist = Infinity;
+  for (let i = 0; i < nodes.length; i++) {
+    for (let j = i + 1; j < nodes.length; j++) {
+      minDist = Math.min(minDist, Math.hypot(nodes[i].x - nodes[j].x, nodes[i].y - nodes[j].y));
+    }
+  }
+
+  assert.ok(spreadRatio(nodes) > 0.45, `Expected organic 2D spread, got ${spreadRatio(nodes)}`);
+  assert.ok(spreadRatio(nodes.slice(4, 8)) > 0.15, 'Shared hubs must not collapse onto a straight line');
+  assert.ok(minDist >= 40, `Expected minimum spacing >= 40px, got ${minDist}`);
+
+  // Scatter preserves pinned node position while moving unpinned nodes
+  nodes[0].pinned = true;
+  const pinnedX = nodes[0].x;
+  const pinnedY = nodes[0].y;
+  const prevX1 = nodes[1].x;
+  scatterNodes(nodes, 424242);
+  assert.equal(nodes[0].x, pinnedX);
+  assert.equal(nodes[0].y, pinnedY);
+  assert.notEqual(nodes[1].x, prevX1);
+});
+
+test('Email comparison engine detects multi-account links, aliases, distinct users, and suggests closest match', async () => {
+  const { compareAttempts, suggestComparisonTarget } = await import('../public/admin/compare-utils.js');
+
+  const now = Date.now();
+  const voteA = {
+    id: 1,
+    createdAt: new Date(now).toISOString(),
+    createdAtMs: now,
+    rawEmail: 'ivan.petrov@gmail.com',
+    canonicalEmail: 'ivanpetrov@gmail.com',
+    emailDomain: 'gmail.com',
+    emailPrefixPattern: null,
+    ip: '188.134.90.115',
+    subnet: '188.134.90.0/24',
+    deviceHash: 'dev_hash_same_pc',
+    canvasHash: 'cnv_1',
+    webglHash: 'wgl_1',
+    audioHash: 'aud_1',
+    storageToken: 'tok_shared_1',
+    cookieToken: 'ck_shared_1',
+    verdict: 'accepted',
+    riskScore: 0,
+    riskThreshold: 50,
+    layerResults: [],
+    telemetry: {
+      userAgent: 'Chrome/131',
+      geoEnv: { timezone: 'Europe/Moscow', language: 'ru-RU' },
+      fingerprintSummary: { screen: { width: 1920, height: 1080 }, hardware: { cores: 8, memory: 16, platform: 'Win32' } },
+      behavior: { dwellTimeMs: 4200, mouseMoves: 25, keystrokes: 16 },
+    },
+  };
+
+  const voteSameUser = {
+    ...voteA,
+    id: 2,
+    createdAtMs: now + 35_000,
+    createdAt: new Date(now + 35_000).toISOString(),
+    rawEmail: 'ivanpetrov+alt@gmail.com',
+    canonicalEmail: 'ivanpetrov@gmail.com',
+    verdict: 'silent_blocked',
+    riskScore: 95,
+  };
+
+  const voteDifferentUser = {
+    id: 3,
+    createdAt: new Date(now + 3_600_000).toISOString(),
+    createdAtMs: now + 3_600_000,
+    rawEmail: 'elena.sokolova@yandex.ru',
+    canonicalEmail: 'elena.sokolova@yandex.ru',
+    emailDomain: 'yandex.ru',
+    emailPrefixPattern: null,
+    ip: '91.201.44.12',
+    subnet: '91.201.44.0/24',
+    deviceHash: 'dev_hash_other_mac',
+    canvasHash: 'cnv_2',
+    webglHash: 'wgl_2',
+    audioHash: 'aud_2',
+    storageToken: 'tok_other_2',
+    cookieToken: 'ck_other_2',
+    verdict: 'accepted',
+    riskScore: 0,
+    riskThreshold: 50,
+    layerResults: [],
+    telemetry: null,
+  };
+
+  const highCmp = compareAttempts(voteA, voteSameUser);
+  assert.equal(highCmp.matchLevel, 'high');
+  assert.ok(highCmp.matchScore >= 80);
+  assert.ok(highCmp.sharedSignals.some((s) => s.label.includes('канонический email')));
+  assert.ok(highCmp.sharedSignals.some((s) => s.label.includes('deviceHash')));
+
+  const lowCmp = compareAttempts(voteA, voteDifferentUser);
+  assert.equal(lowCmp.matchLevel, 'low');
+  assert.ok(lowCmp.matchScore < 25);
+  assert.equal(lowCmp.sharedSignals.length, 0);
+
+  // suggestComparisonTarget picks voteSameUser over voteDifferentUser
+  const suggested = suggestComparisonTarget(voteA, [voteA, voteDifferentUser, voteSameUser]);
+  assert.equal(suggested.id, voteSameUser.id);
+});

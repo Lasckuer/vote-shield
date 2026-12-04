@@ -1,5 +1,6 @@
 // VoteShield Admin Panel client logic
 import { createObsidianGraph } from './graph-view.js';
+import { compareAttempts, suggestComparisonTarget } from './compare-utils.js';
 
 const DESKTOP_TOKEN = window.voteShieldDesktop?.desktopToken || '';
 const IS_DESKTOP = Boolean(window.voteShieldDesktop?.isDesktop);
@@ -23,8 +24,17 @@ const attemptsTbody = document.getElementById('attempts-tbody');
 
 const attemptDialog = document.getElementById('attempt-dialog');
 const dialogTitle = document.getElementById('dialog-title');
+const dialogBadges = document.getElementById('dialog-badges');
 const dialogSubtitle = document.getElementById('dialog-subtitle');
 const dialogBody = document.getElementById('dialog-body');
+
+const compareDialog = document.getElementById('compare-dialog');
+const compareDialogBody = document.getElementById('compare-dialog-body');
+const openCompareBtn = document.getElementById('open-compare-btn');
+const compareSelectionBar = document.getElementById('compare-selection-bar');
+const compareSelectionText = document.getElementById('compare-selection-text');
+const compareSelectedBtn = document.getElementById('compare-selected-btn');
+const compareClearBtn = document.getElementById('compare-clear-btn');
 
 const resetDialog = document.getElementById('reset-dialog');
 const openResetDialogBtn = document.getElementById('open-reset-dialog-btn');
@@ -40,6 +50,9 @@ let layersMeta = [];
 let activeTab = 'attempts';
 let pollTimer = null;
 let pendingDeleteVote = null; // { id, rawEmail, closeDetailAfter }
+let cachedAttempts = [];
+let selectedCompareIds = []; // max 2 attempt IDs selected in table
+let compareFilterMode = 'all'; // 'all' | 'same' | 'diff'
 
 // --- Dialog progressive fallback for closedby="any" (modern-web-guidance: dialog) ---
 if (!('closedBy' in HTMLDialogElement.prototype)) {
@@ -60,6 +73,10 @@ if (!('closedBy' in HTMLDialogElement.prototype)) {
 
 attemptDialog.addEventListener('close', () => {
   attemptDialog.returnValue = '';
+});
+
+compareDialog?.addEventListener('close', () => {
+  compareDialog.returnValue = '';
 });
 
 let resetActionHandled = false;
@@ -421,6 +438,67 @@ async function loadStats() {
   }
 }
 
+function syncCompareSelectionBar() {
+  if (!compareSelectionBar || !compareSelectionText || !compareSelectedBtn) return;
+  if (selectedCompareIds.length === 0) {
+    compareSelectionBar.hidden = true;
+    return;
+  }
+  compareSelectionBar.hidden = false;
+  const chips = selectedCompareIds.map((id) => {
+    const found = cachedAttempts.find((a) => a.id === id);
+    const label = found ? `#${found.id} ${found.rawEmail}` : `#${id}`;
+    return `<span class="compare-chip">${escapeHtml(label)}</span>`;
+  });
+  const hint =
+    selectedCompareIds.length === 1
+      ? '<span class="muted">Выберите ещё одну почту или нажмите «Сравнить» для автоподбора</span>'
+      : '';
+  compareSelectionText.innerHTML = `<span>Для сравнения:</span>${chips.join('')}${hint}`;
+  compareSelectedBtn.textContent =
+    selectedCompareIds.length >= 2 ? '⇄ Сравнить выбранные (2)' : '⇄ Сравнить с похожей';
+}
+
+function toggleCompareSelection(id, checked) {
+  const numId = Number(id);
+  if (checked) {
+    selectedCompareIds = selectedCompareIds.filter((x) => x !== numId);
+    selectedCompareIds.push(numId);
+    if (selectedCompareIds.length > 2) {
+      selectedCompareIds = selectedCompareIds.slice(-2);
+    }
+  } else {
+    selectedCompareIds = selectedCompareIds.filter((x) => x !== numId);
+  }
+  for (const cb of attemptsTbody.querySelectorAll('.compare-check')) {
+    const rowId = Number(cb.dataset.id);
+    const isSel = selectedCompareIds.includes(rowId);
+    cb.checked = isSel;
+    cb.closest('tr')?.classList.toggle('is-compare-selected', isSel);
+  }
+  syncCompareSelectionBar();
+}
+
+function renderLayerMatrixHtml(layerResults) {
+  return (layerResults || [])
+    .map((lr) => {
+      const icon =
+        lr.status === 'passed'
+          ? '✓'
+          : lr.status === 'failed'
+            ? '✕'
+            : lr.status === 'warn'
+              ? '!'
+              : lr.status === 'unverified'
+                ? '?'
+                : '–';
+      const unvNote = lr.unverifiedChecks > 0 ? ` · ${lr.unverifiedChecks} не пров.` : '';
+      const unvPillTag = lr.status === 'passed' && lr.unverifiedChecks > 0 ? ` (${lr.unverifiedChecks}?)` : '';
+      return `<span class="lm-pill lm-${lr.status}" title="${escapeHtml(lr.title)}: ${lr.weightedScore} балл.${unvNote}">${icon} ${escapeHtml(lr.shortTitle)}${unvPillTag}</span>`;
+    })
+    .join('');
+}
+
 async function loadAttempts() {
   const params = new URLSearchParams({
     verdict: filterVerdict.value,
@@ -429,10 +507,13 @@ async function loadAttempts() {
     limit: '100',
   });
   const data = await apiFetch(`/api/admin/attempts?${params.toString()}`);
+  cachedAttempts = Array.isArray(data.items) ? data.items : [];
+  selectedCompareIds = selectedCompareIds.filter((id) => cachedAttempts.some((a) => a.id === id));
+  syncCompareSelectionBar();
 
   if (!data.items.length) {
     attemptsTbody.innerHTML =
-      '<tr><td colspan="7" class="empty-cell">Попыток по выбранному фильтру не найдено.</td></tr>';
+      '<tr><td colspan="8" class="empty-cell">Попыток по выбранному фильтру не найдено.</td></tr>';
     return;
   }
 
@@ -442,24 +523,8 @@ async function loadAttempts() {
       const riskCls =
         item.riskScore >= item.riskThreshold ? 'risk-high' : item.riskScore >= 25 ? 'risk-med' : 'risk-low';
 
-      const matrixHtml = (item.layerResults || [])
-        .map((lr) => {
-          const icon =
-            lr.status === 'passed'
-              ? '✓'
-              : lr.status === 'failed'
-                ? '✕'
-                : lr.status === 'warn'
-                  ? '!'
-                  : lr.status === 'unverified'
-                    ? '?'
-                    : '–';
-          const unvNote = lr.unverifiedChecks > 0 ? ` · ${lr.unverifiedChecks} не пров.` : '';
-          const unvPillTag = lr.status === 'passed' && lr.unverifiedChecks > 0 ? ` (${lr.unverifiedChecks}?)` : '';
-          return `<span class="lm-pill lm-${lr.status}" title="${escapeHtml(lr.title)}: ${lr.weightedScore} балл.${unvNote}">${icon} ${escapeHtml(lr.shortTitle)}${unvPillTag}</span>`;
-        })
-        .join('');
-
+      const matrixHtml = renderLayerMatrixHtml(item.layerResults);
+      const isSelected = selectedCompareIds.includes(item.id);
       const visibleText = getUserVisibleLabel(item.userVisibleResult);
       const isPendingReview = item.verdict === 'manual_review';
       const quickReviewBtns = isPendingReview
@@ -470,7 +535,10 @@ async function loadAttempts() {
         : '';
 
       return `
-        <tr>
+        <tr class="${isSelected ? 'is-compare-selected' : ''}">
+          <td class="col-select">
+            <input type="checkbox" class="compare-check" data-id="${item.id}" ${isSelected ? 'checked' : ''} aria-label="Выбрать попытку #${item.id} (${escapeHtml(item.rawEmail)}) для сравнения">
+          </td>
           <th>
             <span class="email-main">#${item.id} · ${escapeHtml(item.rawEmail)}</span>
             ${isAlias ? `<span class="alias-tag">Алиас → ${escapeHtml(item.canonicalEmail)}</span>` : ''}
@@ -503,6 +571,9 @@ async function loadAttempts() {
     })
     .join('');
 
+  for (const cb of attemptsTbody.querySelectorAll('.compare-check')) {
+    cb.addEventListener('change', () => toggleCompareSelection(cb.dataset.id, cb.checked));
+  }
   for (const btn of attemptsTbody.querySelectorAll('.inspect-btn')) {
     btn.addEventListener('click', () => openAttemptDetail(Number(btn.dataset.id)));
   }
@@ -533,6 +604,29 @@ async function loadAttempts() {
   }
 }
 
+function renderCheckRowHtml(c) {
+  const icon =
+    c.status === 'pass'
+      ? '✅'
+      : c.status === 'fail'
+        ? '❌'
+        : c.status === 'warn'
+          ? '⚠️'
+          : c.status === 'unverified'
+            ? '❓'
+            : '⏭️';
+  return `
+    <div class="check-row ${c.status}">
+      <span aria-hidden="true">${icon}</span>
+      <div>
+        <span class="check-title">${escapeHtml(c.title)}</span>
+        <span class="check-detail">${escapeHtml(c.detail)}</span>
+      </div>
+      <span class="check-pts ${c.score === 0 ? 'zero' : ''}">${c.score > 0 ? `+${c.score}` : '0'}</span>
+    </div>
+  `;
+}
+
 async function openAttemptDetail(id, { alreadyOpen = false } = {}) {
   let item;
   try {
@@ -542,179 +636,204 @@ async function openAttemptDetail(id, { alreadyOpen = false } = {}) {
   }
   if (!item || !item.id) return;
 
-  dialogTitle.textContent = `Попытка #${item.id} — ${item.rawEmail}`;
-  dialogSubtitle.textContent = `${formatTime(item.createdAt)} · IP: ${item.ip} · Канонический email: ${item.canonicalEmail}`;
+  const isAlias = item.rawEmail.toLowerCase() !== item.canonicalEmail.toLowerCase();
+  const shortPc = item.deviceHash ? ` · ПК: ${item.deviceHash.slice(0, 8)}` : '';
+  const riskCls = item.riskScore >= item.riskThreshold ? 'risk-high' : item.riskScore >= 25 ? 'risk-med' : 'risk-low';
+
+  dialogTitle.textContent = `#${item.id} · ${item.rawEmail}`;
+  if (dialogBadges) {
+    dialogBadges.innerHTML = `
+      <span class="badge badge-${item.verdict}">${escapeHtml(getVerdictDisplayLabel(item))}</span>
+      <span class="badge" style="background:rgba(15,23,42,0.8);border:1px solid var(--border);">Риск <strong class="${riskCls}" style="margin-left:0.2rem;">${item.riskScore}</strong>/${item.riskThreshold}</span>
+    `;
+  }
+  dialogSubtitle.textContent = `${formatTime(item.createdAt)} · ${item.ip}${shortPc}${isAlias ? ` · → ${item.canonicalEmail}` : ''}`;
 
   const isBlocked =
     item.verdict === 'silent_blocked' || item.verdict === 'hard_blocked' || item.verdict === 'manual_rejected';
   const isManualReview = item.verdict === 'manual_review';
 
-  let bannerHtml;
+  let reasonTone = 'ok';
+  let reasonText = `Все ${item.passedLayers} из ${(item.layerResults || []).length} слоёв пройдены · ${getUserVisibleLabel(item.userVisibleResult)}`;
   if (isManualReview) {
-    bannerHtml = `
-      <div class="blocker-banner review">
-        <strong>Требуется ручная проверка — защита не уверена на 100%</strong>
-        <div>${escapeHtml(item.blockingReason || `Риск-скор ${item.riskScore} находится в серой зоне ниже порога автоблокировки (${item.riskThreshold})`)}</div>
-        <div class="email-sub" style="margin-top:0.35rem;color:#e9d5ff;">
-          Риск ${item.riskScore} / ${item.riskThreshold} · Пройдено слоёв: ${item.passedLayers}, провалено: ${item.failedLayers} · ${getUserVisibleLabel(item.userVisibleResult)}
-        </div>
-      </div>
-    `;
+    reasonTone = 'review';
+    reasonText = `На ручной проверке: ${item.blockingReason || 'риск в серой зоне'} · ${getUserVisibleLabel(item.userVisibleResult)}`;
   } else if (isBlocked) {
-    bannerHtml = `
-      <div class="blocker-banner">
-        <strong>${item.verdict === 'manual_rejected' ? 'Голос отклонён администратором вручную' : `На какой защите не удалось накрутить голос (${escapeHtml(LAYER_SHORT_NAMES[item.primaryBlockingLayer] || item.primaryBlockingLayer || 'Совокупный риск')})`}:</strong>
-        <div>${escapeHtml(item.blockingReason || 'Превышен порог суммарного риска')}</div>
-        <div class="email-sub" style="margin-top:0.35rem;color:#fecaca;">
-          Итог для админа: ${escapeHtml(getVerdictDisplayLabel(item))} (риск ${item.riskScore} / ${item.riskThreshold}) · ${getUserVisibleLabel(item.userVisibleResult)}
-        </div>
-      </div>
-    `;
-  } else {
-    bannerHtml = `
-      <div class="blocker-banner ok">
-        <strong>Голос принят (${escapeHtml(getVerdictDisplayLabel(item))})</strong>
-        <div>Риск-скор ${item.riskScore} ниже порога блокировки ${item.riskThreshold}. Пройдено слоёв: ${item.passedLayers} из ${(item.layerResults || []).length}.</div>
-      </div>
-    `;
+    reasonTone = 'danger';
+    reasonText =
+      item.verdict === 'manual_rejected'
+        ? `Отклонён вручную${item.reviewNote ? ` (${item.reviewNote})` : ''}`
+        : `${item.blockingReason || 'Превышен порог суммарного риска'} · ${getUserVisibleLabel(item.userVisibleResult)}`;
   }
 
-  const reviewStatusSummary =
-    item.reviewStatus === 'pending'
-      ? 'Ожидает решения администратора'
-      : item.reviewStatus === 'approved'
-        ? `Одобрено вручную${item.reviewedAt ? ` (${formatTime(item.reviewedAt)})` : ''}`
-        : item.reviewStatus === 'rejected'
-          ? `Отклонено вручную${item.reviewedAt ? ` (${formatTime(item.reviewedAt)})` : ''}`
-          : 'Автоматическое решение (можно переопределить вручную)';
+  const hasExistingNote = Boolean(item.reviewNote);
 
-  const origNote =
-    item.originalVerdict && item.originalVerdict !== item.verdict
-      ? `<span class="email-sub">Исходный вердикт защиты: ${escapeHtml(VERDICT_LABELS[item.originalVerdict] || item.originalVerdict)}</span>`
-      : '';
+  const layers = item.layerResults || [];
+  const failedCount = layers.filter((l) => l.status === 'failed').length;
+  const warnCount = layers.filter((l) => l.status === 'warn').length;
+  const passedCount = layers.filter((l) => l.status === 'passed').length;
 
-  const reviewPanelHtml = `
-    <div class="review-panel">
-      <div class="review-panel-head">
-        <div>
-          <strong>Ручная проверка и управление голосом</strong>
-          <div class="email-sub">${escapeHtml(reviewStatusSummary)}</div>
-          ${origNote}
-        </div>
-        <button type="button" id="detail-delete-vote-btn" class="btn btn-danger-outline btn-sm">🗑 Удалить голос</button>
-      </div>
-      <div class="review-note-row">
-        <input type="text" id="detail-review-note" maxlength="500" placeholder="Комментарий проверки (необязательно)..." value="${escapeHtml(item.reviewNote || '')}">
-      </div>
-      <div class="review-panel-actions">
-        <button type="button" id="detail-approve-btn" class="btn btn-success btn-sm">✓ Принять голос</button>
-        <button type="button" id="detail-reject-btn" class="btn btn-danger btn-sm">✕ Отклонить (накрутка)</button>
-        ${item.verdict !== 'manual_review' ? '<button type="button" id="detail-reset-review-btn" class="btn btn-secondary btn-sm">↩ Вернуть на проверку</button>' : ''}
-        <span id="detail-review-msg" class="saved-msg" role="status" aria-live="polite"></span>
-      </div>
-    </div>
-  `;
-
-  const metaHtml = `
-    <div class="meta-strip">
-      <div class="meta-box"><span>IP / Подсеть</span>${escapeHtml(item.ip)} (${escapeHtml(item.subnet)})</div>
-      <div class="meta-box"><span>Отпечаток ПК (deviceHash)</span>${escapeHtml(item.deviceHash || 'нет')}</div>
-      <div class="meta-box"><span>Токен хранилища</span>${escapeHtml(item.storageToken || 'нет')}</div>
-      <div class="meta-box"><span>HttpOnly Cookie</span>${escapeHtml(item.cookieToken || 'нет')}</div>
-    </div>
-  `;
-
-  const CHECK_STATUS_LABELS = {
-    pass: 'Пройдено',
-    fail: 'Провал',
-    warn: 'Внимание',
-    unverified: 'Не проверено',
-    skipped: 'Отключено',
-  };
-
-  const layersHtml = (item.layerResults || [])
+  const layersHtml = layers
     .map((lr) => {
-      const statusText =
-        lr.status === 'passed'
-          ? lr.unverifiedChecks > 0
-            ? `ПРОЙДЕНА (${lr.unverifiedChecks} не пров.)`
-            : 'ПРОЙДЕНА'
-          : lr.status === 'failed'
-            ? 'НЕ ПРОЙДЕНА'
-            : lr.status === 'warn'
-              ? 'ВНИМАНИЕ'
-              : lr.status === 'unverified'
-                ? 'НЕ ПРОВЕРЕНА'
-                : 'ОТКЛЮЧЕНА';
-      const badgeCls =
-        lr.status === 'passed'
-          ? 'badge-accepted'
-          : lr.status === 'failed'
-            ? 'badge-hard_blocked'
-            : lr.status === 'unverified'
-              ? 'badge-unverified'
-              : 'badge-flagged';
+      const checks = lr.checks || [];
+      const issueChecks = checks.filter((c) => c.status === 'fail' || c.status === 'warn');
+      const otherChecks = checks.filter((c) => c.status !== 'fail' && c.status !== 'warn');
+      const hasIssue = lr.status === 'failed' || lr.status === 'warn' || issueChecks.length > 0;
 
-      const checksHtml = (lr.checks || [])
-        .map((c) => {
-          const icon =
-            c.status === 'pass'
+      const statusIcon =
+        lr.status === 'failed'
+          ? '❌'
+          : lr.status === 'warn'
+            ? '⚠️'
+            : lr.status === 'passed'
               ? '✅'
-              : c.status === 'fail'
-                ? '❌'
-                : c.status === 'warn'
-                  ? '⚠️'
-                  : c.status === 'unverified'
-                    ? '❓'
-                    : '⏭️';
-          const stLabel = CHECK_STATUS_LABELS[c.status] || c.status;
-          return `
-            <li class="check-item ${c.status}">
-              <span aria-hidden="true">${icon}</span>
-              <div>
-                <span class="check-title">${escapeHtml(c.title)}<span class="check-status-tag ${c.status}">${escapeHtml(stLabel)}</span></span>
-                <span class="check-detail">${escapeHtml(c.detail)}</span>
-              </div>
-              <span class="check-pts ${c.score === 0 ? 'zero' : ''}">${c.score > 0 ? `+${c.score}` : '0'}</span>
-            </li>
+              : lr.status === 'unverified'
+                ? '❓'
+                : '⏭️';
+
+      const summaryTag =
+        lr.failedChecks > 0
+          ? `<span class="badge badge-hard_blocked">${lr.failedChecks} провал.</span>`
+          : lr.warnChecks > 0
+            ? `<span class="badge badge-flagged">${lr.warnChecks} вним.</span>`
+            : lr.status === 'passed'
+              ? `<span class="badge badge-accepted">OK${lr.unverifiedChecks > 0 ? ` · ${lr.unverifiedChecks}?` : ''}</span>`
+              : lr.status === 'unverified'
+                ? '<span class="badge badge-unverified">Не пров.</span>'
+                : '<span class="badge badge-unverified">Откл.</span>';
+
+      let bodyHtml;
+      if (issueChecks.length > 0) {
+        bodyHtml = issueChecks.map(renderCheckRowHtml).join('');
+        if (otherChecks.length > 0) {
+          bodyHtml += `
+            <details class="sub-checks">
+              <summary>Показать остальные проверки слоя (${otherChecks.length})</summary>
+              <div class="sub-checks-list">${otherChecks.map(renderCheckRowHtml).join('')}</div>
+            </details>
           `;
-        })
-        .join('');
+        }
+      } else {
+        bodyHtml = checks.map(renderCheckRowHtml).join('');
+      }
 
       return `
-        <article class="layer-card">
-          <div class="layer-card-head">
-            <span class="layer-card-title">${escapeHtml(lr.title)}</span>
-            <div>
-              <span class="muted" style="margin-right:0.6rem;">Баллы: ${lr.weightedScore} (вес ×${lr.weight})</span>
-              <span class="badge ${badgeCls}">${statusText}</span>
-            </div>
-          </div>
-          <ul class="check-list">${checksHtml}</ul>
-        </article>
+        <details class="layer-acc status-${lr.status}" ${hasIssue ? 'open' : ''}>
+          <summary>
+            <span class="layer-acc-left">
+              <span class="acc-chevron" aria-hidden="true">▾</span>
+              <span aria-hidden="true">${statusIcon}</span>
+              <span>${escapeHtml(lr.title)}</span>
+            </span>
+            <span class="layer-acc-right">
+              ${summaryTag}
+              <span class="layer-acc-score ${lr.weightedScore > 0 ? 'nonzero' : ''}">${lr.weightedScore > 0 ? `+${lr.weightedScore}` : '0'}</span>
+            </span>
+          </summary>
+          <div class="layer-acc-body">${bodyHtml}</div>
+        </details>
       `;
     })
     .join('');
 
-  const rawTelemetryHtml = `
-    <details style="margin-top:1rem;">
-      <summary style="cursor:pointer;color:#a5b4fc;font-weight:600;">Сырая телеметрия клиента (JSON)</summary>
-      <pre class="json-dump">${escapeHtml(JSON.stringify(item.telemetry, null, 2))}</pre>
+  const allInitiallyOpen = layers.length > 0 && layers.every((lr) => lr.status === 'failed' || lr.status === 'warn');
+
+  dialogBody.innerHTML = `
+    <div class="inspector-reason ${reasonTone}">${escapeHtml(reasonText)}</div>
+
+    <div class="inspector-toolbar">
+      <div class="inspector-toolbar-group">
+        <button type="button" id="detail-approve-btn" class="btn btn-success btn-sm">✓ Принять</button>
+        <button type="button" id="detail-reject-btn" class="btn btn-danger btn-sm">✕ Отклонить</button>
+        ${item.verdict !== 'manual_review' ? '<button type="button" id="detail-reset-review-btn" class="btn btn-secondary btn-sm">↩ На проверку</button>' : ''}
+        <button type="button" id="detail-toggle-note-btn" class="btn btn-ghost btn-sm" aria-expanded="${hasExistingNote ? 'true' : 'false'}">💬 Заметка</button>
+        <span id="detail-review-msg" class="saved-msg" role="status" aria-live="polite"></span>
+      </div>
+      <div class="inspector-toolbar-group">
+        <button type="button" id="detail-compare-btn" class="btn btn-outline btn-sm">⇄ Сравнить</button>
+        <button type="button" id="detail-delete-vote-btn" class="btn btn-danger-outline btn-sm btn-icon" title="Удалить голос" aria-label="Удалить голос">🗑</button>
+      </div>
+    </div>
+
+    <div id="detail-note-wrap" class="inspector-note-wrap" ${hasExistingNote ? '' : 'hidden'}>
+      <input type="text" id="detail-review-note" maxlength="500" placeholder="Комментарий ручной проверки (сохранится при нажатии Принять/Отклонить)..." value="${escapeHtml(item.reviewNote || '')}">
+    </div>
+
+    <div class="inspector-layers-bar">
+      <span>Слои: провалов <strong>${failedCount}</strong> · внимания <strong>${warnCount}</strong> · пройдено <strong>${passedCount}</strong></span>
+      <button type="button" id="detail-toggle-all-layers" class="btn btn-ghost btn-sm" aria-expanded="${allInitiallyOpen ? 'true' : 'false'}">
+        ${allInitiallyOpen ? 'Свернуть все' : 'Раскрыть все'}
+      </button>
+    </div>
+
+    <div id="detail-layers-accordion" class="layer-accordion">
+      ${layersHtml}
+    </div>
+
+    <details class="tech-details">
+      <summary>Технические идентификаторы и сырая телеметрия (JSON)</summary>
+      <div class="tech-details-body">
+        <div class="tech-kv-grid">
+          <div class="tech-kv"><span>IP / Подсеть</span>${escapeHtml(item.ip)} (${escapeHtml(item.subnet)})</div>
+          <div class="tech-kv"><span>deviceHash</span>${escapeHtml(item.deviceHash || 'нет')}</div>
+          <div class="tech-kv"><span>storageToken</span>${escapeHtml(item.storageToken || 'нет')}</div>
+          <div class="tech-kv"><span>cookieToken</span>${escapeHtml(item.cookieToken || 'нет')}</div>
+        </div>
+        <pre class="json-dump">${escapeHtml(JSON.stringify(item.telemetry, null, 2))}</pre>
+      </div>
     </details>
   `;
 
-  dialogBody.innerHTML = `${bannerHtml}${reviewPanelHtml}${metaHtml}<div class="layer-cards">${layersHtml}</div>${rawTelemetryHtml}`;
-
+  const noteWrap = document.getElementById('detail-note-wrap');
   const noteInput = document.getElementById('detail-review-note');
+  const toggleNoteBtn = document.getElementById('detail-toggle-note-btn');
   const reviewMsg = document.getElementById('detail-review-msg');
+
+  toggleNoteBtn?.addEventListener('click', () => {
+    if (!noteWrap) return;
+    const willShow = noteWrap.hidden;
+    noteWrap.hidden = !willShow;
+    toggleNoteBtn.setAttribute('aria-expanded', String(willShow));
+    if (willShow) noteInput?.focus();
+  });
+
+  const accordionEl = document.getElementById('detail-layers-accordion');
+  const toggleAllBtn = document.getElementById('detail-toggle-all-layers');
+  const syncToggleAllLabel = () => {
+    if (!accordionEl || !toggleAllBtn) return;
+    const allDetails = [...accordionEl.querySelectorAll(':scope > details')];
+    const allOpen = allDetails.length > 0 && allDetails.every((d) => d.open);
+    toggleAllBtn.setAttribute('aria-expanded', String(allOpen));
+    toggleAllBtn.textContent = allOpen ? 'Свернуть все' : 'Раскрыть все';
+  };
+  toggleAllBtn?.addEventListener('click', () => {
+    if (!accordionEl) return;
+    const expand = toggleAllBtn.getAttribute('aria-expanded') !== 'true';
+    for (const d of accordionEl.querySelectorAll(':scope > details')) {
+      d.open = expand;
+    }
+    syncToggleAllLabel();
+  });
+  accordionEl?.addEventListener(
+    'toggle',
+    (e) => {
+      if (e.target.parentElement === accordionEl) syncToggleAllLabel();
+    },
+    { capture: true }
+  );
+
   const runDecision = async (decision, btn) => {
     if (btn) btn.disabled = true;
-    if (reviewMsg) reviewMsg.textContent = 'Сохранение...';
+    if (reviewMsg) {
+      reviewMsg.style.color = '#cbd5e1';
+      reviewMsg.textContent = 'Сохранение...';
+    }
     try {
-      const resp = await submitManualReview(item.id, decision, noteInput?.value || '', { reopenDetail: true });
+      const noteVal = noteWrap && !noteWrap.hidden ? noteInput?.value || '' : undefined;
+      const resp = await submitManualReview(item.id, decision, noteVal, { reopenDetail: true });
       if (!resp?.ok && reviewMsg) {
         reviewMsg.style.color = '#fca5a5';
-        reviewMsg.textContent = resp?.error || 'Не удалось сохранить решение';
+        reviewMsg.textContent = resp?.error || 'Не удалось сохранить';
       }
     } catch {
       if (reviewMsg) {
@@ -734,11 +853,243 @@ async function openAttemptDetail(id, { alreadyOpen = false } = {}) {
   document.getElementById('detail-delete-vote-btn')?.addEventListener('click', () => {
     promptDeleteVote(item.id, item.rawEmail, { closeDetailAfter: true });
   });
+  document.getElementById('detail-compare-btn')?.addEventListener('click', () => {
+    if (attemptDialog.open) attemptDialog.close();
+    setTimeout(() => openCompareDialog(item.id, null), 0);
+  });
 
   if (!alreadyOpen && !attemptDialog.open) {
     attemptDialog.showModal();
   }
 }
+
+// --- Email Comparison Modal ---
+let comparePool = [];
+let compareCurrentA = null;
+let compareCurrentB = null;
+
+async function ensureComparePool(requiredIds = []) {
+  const isFiltered =
+    filterVerdict.value !== 'all' || filterLayer.value !== 'all' || Boolean(filterSearch.value.trim());
+  const missing = requiredIds.filter((id) => id && !cachedAttempts.some((a) => a.id === id));
+  if (!isFiltered && cachedAttempts.length >= 2 && missing.length === 0) {
+    comparePool = [...cachedAttempts];
+    return;
+  }
+  const allData = await apiFetch('/api/admin/attempts?limit=200');
+  comparePool = Array.isArray(allData?.items) ? allData.items : [...cachedAttempts];
+  for (const id of requiredIds) {
+    if (id && !comparePool.some((a) => a.id === id)) {
+      try {
+        const one = await apiFetch(`/api/admin/attempts/${id}`);
+        if (one?.id) comparePool.unshift(one);
+      } catch {
+        // ignore missing
+      }
+    }
+  }
+}
+
+function renderCompareDialogContent() {
+  if (!compareDialogBody) return;
+  if (comparePool.length < 2) {
+    compareDialogBody.innerHTML =
+      '<p class="muted" style="padding:1rem 0;">Для сравнения нужно минимум 2 попытки голосования в журнале.</p>';
+    return;
+  }
+
+  const a = comparePool.find((x) => x.id === compareCurrentA) || comparePool[0];
+  let b = comparePool.find((x) => x.id === compareCurrentB && x.id !== a.id);
+  if (!b) {
+    b = suggestComparisonTarget(a, comparePool) || comparePool.find((x) => x.id !== a.id) || comparePool[1];
+  }
+  compareCurrentA = a.id;
+  compareCurrentB = b.id;
+
+  const cmp = compareAttempts(a, b);
+
+  const optionsHtml = (selectedId) =>
+    comparePool
+      .map(
+        (item) =>
+          `<option value="${item.id}" ${item.id === selectedId ? 'selected' : ''}>#${item.id} · ${escapeHtml(item.rawEmail)} (${escapeHtml(getVerdictDisplayLabel(item))}, риск ${item.riskScore})</option>`
+      )
+      .join('');
+
+  const filteredRows = cmp.rows.filter((row) => {
+    if (compareFilterMode === 'same') return row.match === 'same' || row.match === 'partial';
+    if (compareFilterMode === 'diff') return row.match === 'diff';
+    return true;
+  });
+
+  const matchTagHtml = (m) => {
+    if (m === 'same') return '<span class="compare-match-tag same">Совпадает</span>';
+    if (m === 'partial') return '<span class="compare-match-tag partial">Похоже</span>';
+    if (m === 'diff') return '<span class="compare-match-tag diff">Разное</span>';
+    return '';
+  };
+
+  const rowsHtml = filteredRows
+    .map((row) => {
+      let cellA = escapeHtml(row.valA);
+      let cellB = escapeHtml(row.valB);
+      if (row.isVerdictRow) {
+        cellA = `<span class="badge badge-${a.verdict}">${escapeHtml(getVerdictDisplayLabel(a))}</span> <span class="muted">риск ${a.riskScore}/${a.riskThreshold}</span>`;
+        cellB = `<span class="badge badge-${b.verdict}">${escapeHtml(getVerdictDisplayLabel(b))}</span> <span class="muted">риск ${b.riskScore}/${b.riskThreshold}</span>`;
+      } else if (row.isTimeRow) {
+        cellA = escapeHtml(formatTime(a.createdAt));
+        cellB = escapeHtml(formatTime(b.createdAt));
+      }
+      return `
+        <tr class="match-${row.match}">
+          <th scope="row">
+            <span class="compare-param-label">${escapeHtml(row.label)}${matchTagHtml(row.match)}</span>
+            <span class="compare-param-note">${escapeHtml(row.note)}</span>
+          </th>
+          <td>${cellA}</td>
+          <td>${cellB}</td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  const signalsHtml = cmp.sharedSignals.length
+    ? cmp.sharedSignals.map((s) => `<span class="signal-pill ${s.tone}">${escapeHtml(s.label)}</span>`).join('')
+    : '<span class="muted" style="font-size:0.8rem;">Общих технических идентификаторов не найдено</span>';
+
+  compareDialogBody.innerHTML = `
+    <div class="compare-pickers">
+      <div class="compare-picker">
+        <label for="compare-select-a">Почта A</label>
+        <select id="compare-select-a">${optionsHtml(a.id)}</select>
+      </div>
+      <button type="button" id="compare-swap-btn" class="btn btn-secondary btn-sm" title="Поменять местами" aria-label="Поменять местами A и B">⇄</button>
+      <div class="compare-picker">
+        <label for="compare-select-b">Почта B</label>
+        <select id="compare-select-b">${optionsHtml(b.id)}</select>
+      </div>
+    </div>
+
+    <div class="compare-summary ${cmp.matchLevel}">
+      <div class="compare-summary-top">
+        <strong>${escapeHtml(cmp.summary)}</strong>
+        <span class="compare-score-pill">Совпадение: ${cmp.matchScore}%</span>
+      </div>
+      <div class="compare-signals">${signalsHtml}</div>
+    </div>
+
+    <div class="compare-filter-bar">
+      <div class="compare-filter-tabs" role="group" aria-label="Фильтр параметров сравнения">
+        <button type="button" class="btn btn-secondary btn-sm compare-filter-btn ${compareFilterMode === 'all' ? 'active' : ''}" data-mode="all">Все параметры</button>
+        <button type="button" class="btn btn-secondary btn-sm compare-filter-btn ${compareFilterMode === 'same' ? 'active' : ''}" data-mode="same">Только совпадения</button>
+        <button type="button" class="btn btn-secondary btn-sm compare-filter-btn ${compareFilterMode === 'diff' ? 'active' : ''}" data-mode="diff">Только различия</button>
+      </div>
+      <span class="muted" style="font-size:0.78rem;">Показано строк: ${filteredRows.length + 1}</span>
+    </div>
+
+    <div class="compare-table-wrap">
+      <table class="compare-table">
+        <thead>
+          <tr>
+            <th>Параметр</th>
+            <th>#${a.id} · ${escapeHtml(a.rawEmail)}</th>
+            <th>#${b.id} · ${escapeHtml(b.rawEmail)}</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rowsHtml}
+          <tr>
+            <th scope="row">
+              <span class="compare-param-label">Матрица 6 защит</span>
+              <span class="compare-param-note">Сравнение слоёв</span>
+            </th>
+            <td><div class="layer-matrix">${renderLayerMatrixHtml(a.layerResults)}</div></td>
+            <td><div class="layer-matrix">${renderLayerMatrixHtml(b.layerResults)}</div></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="compare-footer-actions">
+      <button type="button" id="compare-open-a" class="btn btn-secondary btn-sm">Открыть разбор #${a.id}</button>
+      <button type="button" id="compare-open-b" class="btn btn-secondary btn-sm">Открыть разбор #${b.id}</button>
+    </div>
+  `;
+
+  document.getElementById('compare-select-a')?.addEventListener('change', (e) => {
+    const nextA = Number(e.target.value);
+    if (nextA === compareCurrentB) compareCurrentB = compareCurrentA;
+    compareCurrentA = nextA;
+    renderCompareDialogContent();
+  });
+
+  document.getElementById('compare-select-b')?.addEventListener('change', (e) => {
+    const nextB = Number(e.target.value);
+    if (nextB === compareCurrentA) compareCurrentA = compareCurrentB;
+    compareCurrentB = nextB;
+    renderCompareDialogContent();
+  });
+
+  document.getElementById('compare-swap-btn')?.addEventListener('click', () => {
+    [compareCurrentA, compareCurrentB] = [compareCurrentB, compareCurrentA];
+    renderCompareDialogContent();
+  });
+
+  for (const btn of compareDialogBody.querySelectorAll('.compare-filter-btn')) {
+    btn.addEventListener('click', () => {
+      compareFilterMode = btn.dataset.mode || 'all';
+      renderCompareDialogContent();
+    });
+  }
+
+  document.getElementById('compare-open-a')?.addEventListener('click', () => {
+    compareDialog?.close();
+    setTimeout(() => openAttemptDetail(a.id), 0);
+  });
+
+  document.getElementById('compare-open-b')?.addEventListener('click', () => {
+    compareDialog?.close();
+    setTimeout(() => openAttemptDetail(b.id), 0);
+  });
+}
+
+async function openCompareDialog(idA = null, idB = null) {
+  if (!compareDialog) return;
+  try {
+    await ensureComparePool([idA, idB, ...selectedCompareIds]);
+  } catch {
+    return;
+  }
+
+  if (idA) {
+    compareCurrentA = idA;
+    compareCurrentB = idB || null;
+  } else if (selectedCompareIds.length >= 2) {
+    compareCurrentA = selectedCompareIds[0];
+    compareCurrentB = selectedCompareIds[1];
+  } else if (selectedCompareIds.length === 1) {
+    compareCurrentA = selectedCompareIds[0];
+    compareCurrentB = null;
+  } else {
+    compareCurrentA = comparePool[0]?.id || null;
+    compareCurrentB = null;
+  }
+
+  compareFilterMode = 'all';
+  renderCompareDialogContent();
+  if (!compareDialog.open) compareDialog.showModal();
+}
+
+openCompareBtn?.addEventListener('click', () => openCompareDialog());
+compareSelectedBtn?.addEventListener('click', () => openCompareDialog());
+compareClearBtn?.addEventListener('click', () => {
+  selectedCompareIds = [];
+  for (const cb of attemptsTbody.querySelectorAll('.compare-check')) {
+    cb.checked = false;
+    cb.closest('tr')?.classList.remove('is-compare-selected');
+  }
+  syncCompareSelectionBar();
+});
 
 // --- Relation Graph Visualization (Obsidian-style Physics Canvas) ---
 let obsidianGraph = null;
@@ -753,6 +1104,7 @@ function ensureGraphInstance() {
     emptyOverlay: document.getElementById('graph-empty-overlay'),
     searchInput: document.getElementById('graph-search'),
     pauseBtn: document.getElementById('graph-pause-btn'),
+    shuffleBtn: document.getElementById('graph-shuffle-btn'),
     zoomInBtn: document.getElementById('graph-zoom-in'),
     zoomOutBtn: document.getElementById('graph-zoom-out'),
     fitBtn: document.getElementById('graph-fit-btn'),
@@ -918,6 +1270,53 @@ document.getElementById('smtp-test-btn')?.addEventListener('click', async () => 
   }
 });
 
+document.getElementById('email-api-test-btn')?.addEventListener('click', async () => {
+  const emailInput = document.getElementById('email-api-test-email');
+  const msgEl = document.getElementById('email-api-test-msg');
+  const btn = document.getElementById('email-api-test-btn');
+  const email = emailInput?.value?.trim() || '';
+  if (!email) {
+    msgEl.style.color = '#fca5a5';
+    msgEl.textContent = 'Введите email для проверки внешнего Email-API.';
+    return;
+  }
+  btn.disabled = true;
+  msgEl.style.color = '#cbd5e1';
+  msgEl.textContent = 'Запрос к внешнему Email-API...';
+  try {
+    const emailApiConfig = {
+      emailApiProvider: document.getElementById('set-emailApiProvider')?.value || 'none',
+      emailApiKey: document.getElementById('set-emailApiKey')?.value || '',
+      emailApiCustomUrl: document.getElementById('set-emailApiCustomUrl')?.value || '',
+    };
+    const resp = await apiFetch('/api/admin/email-api/test', {
+      method: 'POST',
+      body: JSON.stringify({ email, emailApiConfig }),
+    });
+    if (resp?.error) {
+      msgEl.style.color = '#fca5a5';
+      msgEl.textContent = resp.error;
+    } else if (resp?.status === 'pass') {
+      msgEl.style.color = '#4ade80';
+      msgEl.textContent = `✓ ${resp.detail} (${resp.durationMs} мс)`;
+    } else if (resp?.status === 'warn') {
+      msgEl.style.color = '#fcd34d';
+      msgEl.textContent = `⚠ ${resp.detail} (${resp.durationMs} мс)`;
+    } else if (resp?.status === 'fail') {
+      msgEl.style.color = '#f87171';
+      msgEl.textContent = `✕ ${resp.detail} (${resp.durationMs} мс)`;
+    } else {
+      msgEl.style.color = '#fca5a5';
+      msgEl.textContent = `❓ ${resp?.detail || 'Не удалось проверить Email-API'}${resp?.durationMs ? ` (${resp.durationMs} мс)` : ''}`;
+    }
+  } catch {
+    msgEl.style.color = '#fca5a5';
+    msgEl.textContent = 'Ошибка соединения при проверке внешнего Email-API';
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 async function loadSettings() {
   const data = await apiFetch('/api/admin/settings');
   const s = data.settings;
@@ -956,7 +1355,9 @@ async function loadSettings() {
   document.getElementById('set-emailApiCustomUrl').value = s.emailApiCustomUrl || '';
   const emailApiHint = document.getElementById('email-api-key-hint');
   if (emailApiHint) {
-    emailApiHint.textContent = s.emailApiKeyConfigured ? 'API-ключ сохранён (оставьте пустым, чтобы не менять)' : '';
+    emailApiHint.textContent = s.emailApiKeyConfigured
+      ? 'API-ключ сохранён (оставьте пустым, чтобы не менять)'
+      : 'API-ключ пока не задан';
   }
 
   document.getElementById('set-geoApiProvider').value = s.geoApiProvider || 'none';
@@ -1060,7 +1461,7 @@ settingsForm.addEventListener('submit', async (e) => {
       if (emailApiHint) {
         emailApiHint.textContent = resp.settings.emailApiKeyConfigured
           ? 'API-ключ сохранён (оставьте пустым, чтобы не менять)'
-          : '';
+          : 'API-ключ пока не задан';
       }
       syncSettingsVisibility();
       if (resp.settings.smtpMode === 'dev_log') loadDevOtps();
@@ -1118,6 +1519,7 @@ function startPolling() {
     if (
       autoRefreshCb.checked &&
       !attemptDialog.open &&
+      !compareDialog?.open &&
       !resetDialog.open &&
       !deleteVoteDialog?.open &&
       !adminApp.hidden

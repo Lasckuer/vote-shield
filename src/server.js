@@ -106,6 +106,7 @@ export function createApp(overrides = {}) {
         autoAdminToken: cfg.autoAdminToken,
         smtpDefaults: cfg.smtpDefaults,
         mailTransport: overrides.mailTransport || null,
+        fetchFn: overrides.fetchFn || globalThis.fetch,
       })
     );
   }

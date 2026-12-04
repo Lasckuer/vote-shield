@@ -516,6 +516,65 @@ select:focus-visible {
   white-space: nowrap;
 }
 
+.attempts-table th.col-select,
+.attempts-table td.col-select {
+  width: 38px;
+  min-width: 38px;
+  padding: 0.55rem 0.5rem;
+  text-align: center;
+}
+
+.compare-check {
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+  accent-color: #818cf8;
+  vertical-align: middle;
+}
+
+.compare-selection-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.6rem 0.9rem;
+  margin-bottom: 0.8rem;
+  border-radius: 10px;
+  background: rgba(99, 102, 241, 0.12);
+  border: 1px solid rgba(129, 140, 248, 0.35);
+  font-size: 0.84rem;
+}
+
+.compare-selection-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.compare-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.75);
+  border: 1px solid rgba(129, 140, 248, 0.35);
+  font-size: 0.78rem;
+  color: #e0e7ff;
+}
+
+.compare-selection-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.attempts-table tbody tr.is-compare-selected td,
+.attempts-table tbody tr.is-compare-selected th {
+  background: rgba(99, 102, 241, 0.11);
+}
+
 .attempts-table tbody th {
   position: sticky;
   inset-inline-start: 0;
@@ -664,12 +723,17 @@ select:focus-visible {
   }
 
   .attempts-table {
-    --label-2: "IP / Подсеть";
-    --label-3: "Вердикт";
-    --label-4: "Риск";
-    --label-5: "Защиты";
-    --label-6: "Причина";
-    --label-7: "Действие";
+    --label-3: "IP / Подсеть";
+    --label-4: "Вердикт";
+    --label-5: "Риск";
+    --label-6: "Защиты";
+    --label-7: "Причина";
+    --label-8: "Действие";
+  }
+
+  .attempts-table td.col-select {
+    width: auto;
+    text-align: left;
   }
 
   .attempts-table td::before {
@@ -679,12 +743,12 @@ select:focus-visible {
     margin-inline-end: 0.5rem;
   }
 
-  .attempts-table td:nth-child(2)::before { content: var(--label-2) ": "; }
   .attempts-table td:nth-child(3)::before { content: var(--label-3) ": "; }
   .attempts-table td:nth-child(4)::before { content: var(--label-4) ": "; }
   .attempts-table td:nth-child(5)::before { content: var(--label-5) ": "; }
   .attempts-table td:nth-child(6)::before { content: var(--label-6) ": "; }
   .attempts-table td:nth-child(7)::before { content: var(--label-7) ": "; }
+  .attempts-table td:nth-child(8)::before { content: var(--label-8) ": "; }
 }
 
 /* Native Modal Dialogs (modern-web-guidance: dialog) */
@@ -708,8 +772,476 @@ dialog::backdrop {
 dialog[open].detail-dialog {
   display: flex;
   flex-direction: column;
-  width: min(940px, 94vw);
+  width: min(780px, 94vw);
   max-height: 88vh;
+}
+
+dialog[open].compare-dialog {
+  width: min(980px, 95vw);
+}
+
+.dialog-header-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.dialog-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.25rem;
+}
+
+.dialog-title-row h1 {
+  margin: 0;
+  font-size: 1.12rem;
+  word-break: break-all;
+}
+
+.dialog-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+/* Minimalist Forensic Inspector ("Разбор") */
+.inspector-reason {
+  padding: 0.65rem 0.85rem;
+  border-radius: 10px;
+  font-size: 0.85rem;
+  line-height: 1.4;
+  margin-bottom: 0.85rem;
+  border: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.7);
+}
+.inspector-reason.danger {
+  background: var(--danger-soft);
+  border-color: rgba(239, 68, 68, 0.35);
+  color: #fecaca;
+}
+.inspector-reason.review {
+  background: rgba(168, 85, 247, 0.14);
+  border-color: rgba(192, 132, 252, 0.4);
+  color: #e9d5ff;
+}
+.inspector-reason.ok {
+  background: var(--success-soft);
+  border-color: rgba(34, 197, 94, 0.3);
+  color: #bbf7d0;
+}
+
+.inspector-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-bottom: 0.8rem;
+  margin-bottom: 0.85rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.inspector-toolbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.inspector-note-wrap {
+  margin-bottom: 0.85rem;
+}
+
+.inspector-note-wrap input {
+  padding: 0.5rem 0.75rem;
+  font-size: 0.84rem;
+}
+
+.inspector-layers-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.55rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+/* Accessible minimalist accordion (modern-web-guidance: accordion) */
+.layer-accordion {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.layer-acc {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #0d1425;
+  overflow: hidden;
+}
+
+.layer-acc.status-failed {
+  border-color: rgba(239, 68, 68, 0.38);
+}
+
+.layer-acc.status-warn {
+  border-color: rgba(245, 158, 11, 0.34);
+}
+
+.layer-acc > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.62rem 0.85rem;
+  cursor: pointer;
+  user-select: none;
+  font-size: 0.86rem;
+  background: rgba(23, 32, 54, 0.65);
+  transition: background-color 0.15s ease;
+}
+
+.layer-acc > summary::-webkit-details-marker {
+  display: none;
+}
+
+.layer-acc > summary:hover {
+  background: rgba(30, 41, 67, 0.85);
+}
+
+.layer-acc-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  font-weight: 600;
+}
+
+.layer-acc > summary .acc-chevron {
+  display: inline-block;
+  width: 0.75rem;
+  text-align: center;
+  font-size: 0.72rem;
+  color: var(--muted);
+  flex-shrink: 0;
+  transform: rotate(-90deg);
+}
+
+.layer-acc[open] > summary .acc-chevron {
+  transform: rotate(0deg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .layer-acc > summary .acc-chevron {
+    transition: transform 0.18s ease;
+  }
+}
+
+.layer-acc-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-shrink: 0;
+  font-size: 0.78rem;
+}
+
+.layer-acc-score {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.layer-acc-score.nonzero {
+  color: #fca5a5;
+}
+
+.layer-acc::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.layer-acc:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .layer-acc::details-content {
+    transition: block-size 0.22s ease-in-out, content-visibility 0.22s allow-discrete;
+  }
+}
+
+.layer-acc-body {
+  padding: 0.45rem 0.75rem 0.65rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.check-row {
+  display: grid;
+  grid-template-columns: 18px 1fr auto;
+  gap: 0.5rem;
+  align-items: start;
+  padding: 0.42rem 0.55rem;
+  border-radius: 7px;
+  font-size: 0.81rem;
+  background: rgba(15, 23, 42, 0.55);
+}
+
+.check-row.fail { border-left: 2px solid var(--danger); }
+.check-row.warn { border-left: 2px solid var(--warn); }
+.check-row.pass { border-left: 2px solid rgba(34, 197, 94, 0.5); }
+.check-row.unverified { border-left: 2px solid #64748b; opacity: 0.85; }
+.check-row.skipped { border-left: 2px solid #475569; opacity: 0.65; }
+
+.sub-checks {
+  margin-top: 0.2rem;
+}
+
+.sub-checks > summary {
+  cursor: pointer;
+  font-size: 0.76rem;
+  color: var(--muted);
+  padding: 0.2rem 0.25rem;
+  user-select: none;
+}
+
+.sub-checks > summary:hover {
+  color: var(--text);
+}
+
+.sub-checks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  margin-top: 0.3rem;
+}
+
+.tech-details {
+  margin-top: 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(13, 20, 37, 0.65);
+}
+
+.tech-details > summary {
+  cursor: pointer;
+  padding: 0.58rem 0.85rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+
+.tech-details > summary:hover {
+  color: var(--text);
+}
+
+.tech-details-body {
+  padding: 0 0.85rem 0.85rem;
+}
+
+.tech-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 0.5rem;
+  margin-bottom: 0.7rem;
+}
+
+.tech-kv {
+  padding: 0.45rem 0.65rem;
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 0.76rem;
+  word-break: break-all;
+}
+
+.tech-kv span {
+  display: block;
+  color: var(--muted);
+  font-size: 0.7rem;
+  margin-bottom: 0.15rem;
+}
+
+/* Email Comparison Modal */
+.compare-pickers {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  gap: 0.65rem;
+  align-items: end;
+  margin-bottom: 0.95rem;
+}
+
+@media (max-width: 720px) {
+  .compare-pickers {
+    grid-template-columns: 1fr;
+  }
+}
+
+.compare-picker label {
+  font-size: 0.76rem;
+  color: var(--muted);
+  margin-bottom: 0.25rem;
+}
+
+.compare-summary {
+  padding: 0.8rem 1rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  margin-bottom: 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.compare-summary.high {
+  background: rgba(239, 68, 68, 0.13);
+  border-color: rgba(239, 68, 68, 0.4);
+}
+
+.compare-summary.medium {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.compare-summary.low {
+  background: rgba(34, 197, 94, 0.1);
+  border-color: rgba(34, 197, 94, 0.3);
+}
+
+.compare-summary-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.compare-score-pill {
+  font-weight: 700;
+  font-size: 0.82rem;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.7);
+}
+
+.compare-signals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.signal-pill {
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 0.18rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+
+.signal-pill.danger { background: var(--danger-soft); color: #fecaca; border-color: rgba(239, 68, 68, 0.35); }
+.signal-pill.warn { background: var(--warn-soft); color: #fde68a; border-color: rgba(245, 158, 11, 0.35); }
+.signal-pill.info { background: rgba(56, 189, 248, 0.16); color: #bae6fd; border-color: rgba(56, 189, 248, 0.35); }
+
+.compare-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.7rem;
+}
+
+.compare-filter-tabs {
+  display: inline-flex;
+  gap: 0.3rem;
+}
+
+.compare-filter-tabs .btn.active {
+  background: rgba(99, 102, 241, 0.22);
+  border-color: rgba(129, 140, 248, 0.6);
+  color: #e0e7ff;
+}
+
+.compare-table-wrap {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow-x: auto;
+}
+
+.compare-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.81rem;
+}
+
+.compare-table th,
+.compare-table td {
+  padding: 0.58rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.compare-table thead th {
+  background: #141d33;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #cbd5e1;
+  word-break: break-all;
+}
+
+.compare-table tr:last-child td,
+.compare-table tr:last-child th {
+  border-bottom: none;
+}
+
+.compare-table tr.match-same {
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.compare-table tr.match-partial {
+  background: rgba(245, 158, 11, 0.06);
+}
+
+.compare-param-label {
+  font-weight: 600;
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+
+.compare-param-note {
+  display: block;
+  font-size: 0.71rem;
+  color: var(--muted);
+  font-weight: 400;
+  margin-top: 0.12rem;
+}
+
+.compare-match-tag {
+  display: inline-block;
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0.08rem 0.4rem;
+  border-radius: 999px;
+  margin-left: 0.35rem;
+}
+
+.compare-match-tag.same { background: var(--danger-soft); color: #fecaca; }
+.compare-match-tag.partial { background: var(--warn-soft); color: #fde68a; }
+.compare-match-tag.diff { background: rgba(100, 116, 139, 0.22); color: #94a3b8; }
+
+.compare-footer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-top: 0.9rem;
 }
 
 dialog[open].confirm-dialog {

@@ -753,3 +753,138 @@ test('E2E Manual Review workflow (approve/reject/reset_pending) and Single Vote 
     await srv.repo.close();
   }
 });
+
+test('E2E External Email-API test endpoint, settings persistence, AbstractAPI fallback, and live vote verification', async () => {
+  const seenApiUrls = [];
+  const mockFetch = async (url) => {
+    seenApiUrls.push(url);
+    if (url.includes('emailvalidation.abstractapi.com')) {
+      return {
+        ok: false,
+        status: 401,
+        text: async () => JSON.stringify({ error: { message: 'Key belongs to Email Reputation API' } }),
+      };
+    }
+    if (url.includes('emailreputation.abstractapi.com')) {
+      const isBad = url.includes('fake.mailbox');
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            email_deliverability: {
+              status: isBad ? 'undeliverable' : 'deliverable',
+              status_detail: isBad ? 'mailbox_not_found' : 'valid_email',
+              is_smtp_valid: !isBad,
+            },
+            email_quality: { is_disposable: false, score: isBad ? 0.1 : 0.96 },
+          }),
+      };
+    }
+    if (url.includes('api.zerobounce.net')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ status: 'valid' }),
+      };
+    }
+    return { ok: false, status: 500, text: async () => 'unexpected url' };
+  };
+
+  const srv = await startServer({
+    port: 0,
+    dbPath: ':memory:',
+    adminPassword: 'api-test-password',
+    dnsResolver: mockDnsOk,
+    fetchFn: mockFetch,
+  });
+
+  try {
+    // 1. Unauthenticated test endpoint returns 401
+    const unauth = await fetch(`${srv.url}/api/admin/email-api/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'alice@example.com' }),
+    });
+    assert.equal(unauth.status, 401);
+
+    const loginRes = await fetch(`${srv.url}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'api-test-password' }),
+    });
+    const adminCookie = extractCookieHeader(loginRes);
+
+    // 2. Rejects invalid custom URL without http(s)://
+    const badCustomUrl = await fetch(`${srv.url}/api/admin/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ emailApiProvider: 'custom', emailApiCustomUrl: 'ftp://bad.example' }),
+    });
+    assert.equal(badCustomUrl.status, 400);
+
+    // 3. Save AbstractAPI key and verify it stays masked in response
+    const saveRes = await fetch(`${srv.url}/api/admin/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        powDifficulty: 2,
+        emailApiProvider: 'abstract',
+        emailApiKey: 'secret-abstract-reputation-key',
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const saveBody = await saveRes.json();
+    assert.equal(saveBody.settings.emailApiKey, '');
+    assert.equal(saveBody.settings.emailApiKeyConfigured, true);
+
+    // 4. Live admin test endpoint uses saved key + falls back to Email Reputation API
+    const testOkRes = await fetch(`${srv.url}/api/admin/email-api/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ email: 'real.person@example.com' }),
+    });
+    assert.equal(testOkRes.status, 200);
+    const testOk = await testOkRes.json();
+    assert.equal(testOk.ok, true);
+    assert.equal(testOk.status, 'pass');
+    assert.equal(testOk.evidence.endpointVariant, 'abstract_reputation');
+
+    // Draft config test with ZeroBounce verifies &ip_address= param
+    const testDraftRes = await fetch(`${srv.url}/api/admin/email-api/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        email: 'zb.user@example.com',
+        emailApiConfig: { emailApiProvider: 'zerobounce', emailApiKey: 'draft-zb-key' },
+      }),
+    });
+    assert.equal(testDraftRes.status, 200);
+    const testDraft = await testDraftRes.json();
+    assert.equal(testDraft.ok, true);
+    assert.equal(testDraft.status, 'pass');
+    assert.ok(seenApiUrls.some((u) => u.includes('api.zerobounce.net') && u.includes('&ip_address=')));
+
+    // 5. Real vote submission triggers external Email-API check and blocks fake.mailbox
+    const chRes = await fetch(`${srv.url}/api/challenge`, {
+      headers: { ...BROWSER_HEADERS, 'X-Forwarded-For': '198.18.96.1' },
+    });
+    const cookie = extractCookieHeader(chRes);
+    const ch = await chRes.json();
+    await fetch(`${srv.url}/api/vote`, {
+      method: 'POST',
+      headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/json', Cookie: cookie, 'X-Forwarded-For': '198.18.96.1' },
+      body: JSON.stringify(makeHumanPayload(ch, { email: 'fake.mailbox@example.com' })),
+    });
+
+    const attempts = await (await fetch(`${srv.url}/api/admin/attempts`, { headers: { Cookie: adminCookie } })).json();
+    const row = attempts.items.find((i) => i.rawEmail === 'fake.mailbox@example.com');
+    assert.ok(row);
+    const apiCheck = row.layerResults.find((l) => l.id === 'email_graph').checks.find((c) => c.id === 'email_api');
+    assert.equal(apiCheck.status, 'fail');
+    assert.equal(row.verdict, 'silent_blocked');
+  } finally {
+    await new Promise((resolve) => srv.server.close(resolve));
+    await srv.repo.close();
+  }
+});

@@ -47,7 +47,7 @@ export function createSupabaseRepo({ supabaseUrl, supabaseKey, client } = {}) {
       auth: { persistSession: false, autoRefreshToken: false },
     });
 
-  const SETTINGS_CACHE_TTL_MS = 20_000;
+  const SETTINGS_CACHE_TTL_MS = 3_000;
   let cachedSettings = null;
   let cachedSettingsAt = 0;
 

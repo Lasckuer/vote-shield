@@ -70,7 +70,7 @@ export function createVoteRouter({
         return res.status(400).json({ ok: false, message: 'Введите адрес электронной почты.' });
       }
 
-      const settings = await repo.getSettings();
+      const settings = await repo.getSettings({ bypassCache: true });
       if (!settings.requireEmailOtp) {
         return res.status(400).json({
           ok: false,
@@ -193,7 +193,7 @@ export function createVoteRouter({
         });
       }
 
-      const settings = await repo.getSettings();
+      const settings = await repo.getSettings({ bypassCache: true });
       // Ensure HttpOnly tracking cookie is persisted on the client and linked to this vote record
       const cookieInfo = ensureClientCookie(req, res);
 
