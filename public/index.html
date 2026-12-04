@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Голосование</title>
+  <link rel="stylesheet" href="/vote.css">
+</head>
+<body>
+  <main class="vote-shell">
+    <section class="vote-card" aria-labelledby="vote-heading">
+      <div class="vote-badge" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          <path d="m9 12 2 2 4-4"/>
+        </svg>
+      </div>
+
+      <h1 id="vote-heading">Голосование</h1>
+      <p class="vote-subtitle">Введите вашу электронную почту, чтобы отдать голос.</p>
+
+      <form id="vote-form" class="vote-form" novalidate>
+        <div class="field">
+          <label for="email">Электронная почта</label>
+          <span id="email-hint" class="hint">Формат: you@example.com</span>
+          <input
+            type="email"
+            id="email"
+            name="email"
+            required
+            autocomplete="email"
+            inputmode="email"
+            placeholder="name@example.com"
+            aria-describedby="email-hint"
+            data-error="email-error"
+          >
+          <div id="email-error" class="error-msg">
+            <span role="img" aria-label="Ошибка">❌</span> Введите корректный адрес электронной почты в формате you@example.com.
+          </div>
+        </div>
+
+        <!-- Off-screen honeypot field for automated form-filling bots -->
+        <div class="hp-field" aria-hidden="true">
+          <label for="website">Website</label>
+          <input type="text" id="website" name="website" tabindex="-1" autocomplete="off">
+        </div>
+
+        <button type="submit" id="vote-btn" class="vote-btn">
+          <span class="btn-label">Голосовать</span>
+          <span class="btn-spinner" aria-hidden="true"></span>
+        </button>
+
+        <div id="form-feedback" class="feedback" role="status" aria-live="polite" hidden></div>
+      </form>
+
+      <div id="success-panel" class="result-panel" role="status" aria-live="polite" hidden>
+        <div class="result-icon" aria-hidden="true">
+          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"/>
+            <path d="m8 12.5 2.7 2.7L16.5 9.5"/>
+          </svg>
+        </div>
+        <h2 id="result-title">Ваш голос принят</h2>
+        <p id="result-desc" class="result-desc">Спасибо за участие в голосовании.</p>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/js/vote-app.js"></script>
+</body>
+</html>

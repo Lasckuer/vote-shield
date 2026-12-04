@@ -1,0 +1,12 @@
+node_modules/
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+dist/
+out/
+.DS_Store
+Thumbs.db
+npm-debug.log*

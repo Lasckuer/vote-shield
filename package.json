@@ -1,0 +1,22 @@
+{
+  "name": "vote-shield",
+  "version": "1.0.0",
+  "description": "Anti-fraud voting system with 6-layer protection, web admin panel, and Electron desktop app",
+  "type": "module",
+  "main": "desktop/main.cjs",
+  "scripts": {
+    "start": "node src/server.js",
+    "desktop": "electron desktop/main.cjs",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "cookie-parser": "^1.4.7",
+    "express": "^5.1.0"
+  },
+  "devDependencies": {
+    "electron": "^35.1.5"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>VoteShield — Панель администратора</title>
+  <link rel="stylesheet" href="/admin/admin.css">
+</head>
+<body>
+  <!-- Login View -->
+  <main id="login-view" class="login-shell" hidden>
+    <section class="login-card" aria-labelledby="login-heading">
+      <div class="brand-mark">
+        <span class="shield-dot" aria-hidden="true">🛡</span>
+        <span>VoteShield Admin</span>
+      </div>
+      <h1 id="login-heading">Вход в панель администратора</h1>
+      <p class="muted">Введите пароль администратора для просмотра телеметрии защит и графа связей.</p>
+      <form id="login-form" novalidate>
+        <div class="field">
+          <label for="admin-password">Пароль</label>
+          <span id="password-hint" class="hint">По умолчанию для локального запуска: admin123</span>
+          <input
+            type="password"
+            id="admin-password"
+            name="password"
+            required
+            autocomplete="current-password"
+            aria-describedby="password-hint"
+            data-error="password-error"
+          >
+          <div id="password-error" class="error-msg">
+            <span role="img" aria-label="Ошибка">❌</span> Введите пароль администратора.
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary full-width">Войти</button>
+        <div id="login-error" class="alert-error" role="alert" hidden></div>
+      </form>
+    </section>
+  </main>
+
+  <!-- Main Admin App -->
+  <div id="admin-app" class="app-shell" hidden>
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="shield-icon" aria-hidden="true">🛡</span>
+          <div>
+            <div class="brand-title">VoteShield</div>
+            <div class="brand-sub">Антифрод-мониторинг (6 слоёв защиты)</div>
+          </div>
+        </div>
+        <span id="mode-pill" class="mode-pill">Режим: Тихая блокировка</span>
+      </div>
+
+      <div class="topbar-actions">
+        <label class="toggle-inline">
+          <input type="checkbox" id="auto-refresh" checked>
+          <span>Автообновление</span>
+        </label>
+        <button type="button" id="refresh-btn" class="btn btn-secondary">Обновить</button>
+        <button type="button" id="open-vote-btn" class="btn btn-outline">Страница голосования ↗</button>
+        <button type="button" id="logout-btn" class="btn btn-ghost">Выйти</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist" aria-label="Разделы панели">
+      <button type="button" role="tab" class="tab active" data-tab="attempts" aria-selected="true">
+        Журнал и разбор защит
+      </button>
+      <button type="button" role="tab" class="tab" data-tab="graph" aria-selected="false">
+        Граф связей
+      </button>
+      <button type="button" role="tab" class="tab" data-tab="settings" aria-selected="false">
+        Настройки защит
+      </button>
+    </nav>
+
+    <main class="main-content">
+      <!-- TAB 1: Attempts & Analytics -->
+      <section id="tab-attempts" class="tab-panel active">
+        <div class="kpi-grid" id="kpi-grid">
+          <article class="kpi-card">
+            <span class="kpi-label">Всего попыток</span>
+            <strong class="kpi-value" id="kpi-total">0</strong>
+          </article>
+          <article class="kpi-card kpi-success">
+            <span class="kpi-label">Принято (чистых)</span>
+            <strong class="kpi-value" id="kpi-accepted">0</strong>
+          </article>
+          <article class="kpi-card kpi-warn">
+            <span class="kpi-label">Тихая блокировка</span>
+            <strong class="kpi-value" id="kpi-silent">0</strong>
+          </article>
+          <article class="kpi-card kpi-danger">
+            <span class="kpi-label">Явная блокировка</span>
+            <strong class="kpi-value" id="kpi-hard">0</strong>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label">Средний риск-скор</span>
+            <strong class="kpi-value" id="kpi-avg-risk">0</strong>
+          </article>
+        </div>
+
+        <div class="analytics-grid">
+          <section class="panel">
+            <h2>На какой защите чаще всего проваливается накрутка</h2>
+            <p class="panel-sub">Распределение срабатываний и провалов по 6 слоям защиты</p>
+            <div id="layer-breakdown" class="bar-list"></div>
+          </section>
+
+          <section class="panel">
+            <h2>Топ сработавших проверок</h2>
+            <p class="panel-sub">Конкретные правила, остановившие попытки голосования</p>
+            <div id="top-checks-list" class="check-rank-list"></div>
+          </section>
+        </div>
+
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h2 id="attempts-table-caption">Журнал попыток голосования</h2>
+              <p class="panel-sub">Нажмите «Разбор» на любой строке, чтобы увидеть пройденные и проваленные проверки всех 6 слоёв</p>
+            </div>
+            <div class="filters">
+              <select id="filter-verdict" aria-label="Фильтр по вердикту">
+                <option value="all">Все вердикты</option>
+                <option value="blocked">Все заблокированные</option>
+                <option value="silent_blocked">Тихая блокировка</option>
+                <option value="hard_blocked">Явная блокировка</option>
+                <option value="flagged">Подозрительные (флаг)</option>
+                <option value="accepted">Принятые</option>
+              </select>
+              <select id="filter-layer" aria-label="Фильтр по блокирующему слою">
+                <option value="all">Любая блокирующая защита</option>
+                <option value="network">1. Сетевой слой</option>
+                <option value="fingerprint">2. Отпечаток ПК и браузера</option>
+                <option value="storage">3. Клиентские хранилища</option>
+                <option value="geo_env">4. Геолокация и окружение</option>
+                <option value="behavior">5. Поведенческая биометрия</option>
+                <option value="email_graph">6. Почта и граф связей</option>
+              </select>
+              <input type="search" id="filter-search" placeholder="Поиск по email, IP, причине..." aria-label="Поиск попыток">
+            </div>
+          </div>
+
+          <div tabindex="0" role="region" aria-labelledby="attempts-table-caption" class="table-wrapper">
+            <table class="attempts-table">
+              <caption class="visually-hidden">Журнал попыток голосования и результаты 6 слоёв защиты</caption>
+              <thead>
+                <tr>
+                  <th>Попытка / Email</th>
+                  <th>IP / Подсеть</th>
+                  <th>Вердикт</th>
+                  <th>Риск</th>
+                  <th>Матрица 6 защит</th>
+                  <th>Остановившая защита</th>
+                  <th>Действие</th>
+                </tr>
+              </thead>
+              <tbody id="attempts-tbody">
+                <tr>
+                  <td colspan="7" class="empty-cell">Пока нет попыток голосования. Откройте страницу голосования и отправьте первый голос.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- TAB 2: Relation Graph -->
+      <section id="tab-graph" class="tab-panel" hidden>
+        <div class="graph-layout">
+          <section class="panel graph-canvas-panel">
+            <div class="panel-header">
+              <div>
+                <h2>Граф связей (Email ↔ IP ↔ Отпечаток ↔ Хранилище)</h2>
+                <p class="panel-sub">Общие узлы показывают попытки накрутки с разных почт с одного устройства, IP или хранилища</p>
+              </div>
+              <div class="graph-legend">
+                <span class="leg"><i class="dot dot-email-ok"></i>Email (принят)</span>
+                <span class="leg"><i class="dot dot-email-block"></i>Email (блок)</span>
+                <span class="leg"><i class="dot dot-ip"></i>IP</span>
+                <span class="leg"><i class="dot dot-device"></i>ПК/Отпечаток</span>
+                <span class="leg"><i class="dot dot-storage"></i>Хранилище</span>
+              </div>
+            </div>
+            <div class="graph-stage" id="graph-stage">
+              <svg id="graph-svg" viewBox="0 0 900 520" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Граф связей аккаунтов"></svg>
+            </div>
+          </section>
+
+          <aside class="panel graph-side">
+            <h2>Общие узлы (подозрение на ферму)</h2>
+            <p class="panel-sub">Атрибуты, через которые связаны 2 и более аккаунтов</p>
+            <div id="shared-hubs-list" class="hubs-list"></div>
+            <div id="graph-node-inspector" class="node-inspector" hidden>
+              <h3>Выбранный узел</h3>
+              <div id="graph-node-details"></div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- TAB 3: Settings -->
+      <section id="tab-settings" class="tab-panel" hidden>
+        <form id="settings-form" class="settings-grid">
+          <section class="panel">
+            <h2>Режим работы и пороги</h2>
+            <div class="form-row">
+              <label for="set-blockMode">Поведение при обнаружении накрутки</label>
+              <select id="set-blockMode">
+                <option value="silent_block">Тихая блокировка (пользователь видит «Ваш голос принят», админ видит блок)</option>
+                <option value="hard_block">Явная блокировка (пользователь получает сообщение об отказе)</option>
+              </select>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label for="set-riskThreshold">Порог блокировки (риск-скор, 10–100)</label>
+                <input type="number" id="set-riskThreshold" min="10" max="100" step="1">
+              </div>
+              <div class="form-row">
+                <label for="set-flagThreshold">Порог флага (подозрительный голос)</label>
+                <input type="number" id="set-flagThreshold" min="5" max="95" step="1">
+              </div>
+            </div>
+
+            <div class="form-grid-3">
+              <div class="form-row">
+                <label for="set-powDifficulty">Сложность PoW (0–5)</label>
+                <input type="number" id="set-powDifficulty" min="0" max="5" step="1">
+              </div>
+              <div class="form-row">
+                <label for="set-rateLimitWindowSec">Окно rate-limit (сек)</label>
+                <input type="number" id="set-rateLimitWindowSec" min="10" max="3600" step="5">
+              </div>
+              <div class="form-row">
+                <label for="set-rateLimitMaxPerIp">Лимит попыток на IP</label>
+                <input type="number" id="set-rateLimitMaxPerIp" min="1" max="100" step="1">
+              </div>
+            </div>
+
+            <div class="form-row">
+              <label for="set-rateLimitMaxPerSubnet">Лимит попыток на подсеть (/24)</label>
+              <input type="number" id="set-rateLimitMaxPerSubnet" min="1" max="500" step="1">
+            </div>
+
+            <div class="checkbox-stack">
+              <label class="toggle-inline">
+                <input type="checkbox" id="set-enableDnsMxCheck">
+                <span>Проверять MX / DNS записи почтовых доменов</span>
+              </label>
+              <label class="toggle-inline">
+                <input type="checkbox" id="set-trustProxyHeaders">
+                <span>Доверять заголовкам прокси (X-Forwarded-For, CF-Connecting-IP, X-Geo-Country)</span>
+              </label>
+            </div>
+
+            <hr class="divider">
+            <h3>Внешний GeoIP / IP-Intel API (опционально)</h3>
+            <p class="panel-sub">По умолчанию всё работает локально из коробки. При желании подключите внешний API.</p>
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label for="set-geoApiProvider">Провайдер</label>
+                <select id="set-geoApiProvider">
+                  <option value="none">Отключено (только локальные списки и эвристики)</option>
+                  <option value="ip-api">ip-api.com (без ключа для HTTP)</option>
+                  <option value="ipinfo">ipinfo.io (с токеном)</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="set-geoApiKey">API ключ / токен</label>
+                <input type="text" id="set-geoApiKey" placeholder="Опционально">
+              </div>
+            </div>
+          </section>
+
+          <section class="panel">
+            <h2>Управление 6 слоями защиты и весами</h2>
+            <p class="panel-sub">Включайте/отключайте слои или регулируйте вес влияния каждого слоя на итоговый риск-скор</p>
+            <div id="layers-config-list" class="layers-config-list"></div>
+
+            <div class="settings-actions">
+              <button type="submit" class="btn btn-primary">Сохранить настройки</button>
+              <span id="settings-saved-msg" class="saved-msg" role="status" aria-live="polite"></span>
+            </div>
+
+            <hr class="divider">
+            <div class="danger-zone">
+              <div>
+                <strong>Сброс базы тестовых попыток</strong>
+                <p class="panel-sub">Удаляет все записи голосов, граф связей и челленджи (настройки сохраняются).</p>
+              </div>
+              <button type="button" id="open-reset-dialog-btn" class="btn btn-danger">Очистить данные</button>
+            </div>
+          </section>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <!-- Native Modal Dialog: Attempt Forensic Inspector -->
+  <dialog id="attempt-dialog" closedby="any" aria-labelledby="dialog-title" class="detail-dialog">
+    <div class="dialog-header">
+      <div>
+        <h1 id="dialog-title">Детальный разбор попытки</h1>
+        <p id="dialog-subtitle" class="panel-sub"></p>
+      </div>
+      <form method="dialog">
+        <button type="submit" value="close" class="btn btn-ghost" aria-label="Закрыть окно">✕</button>
+      </form>
+    </div>
+    <div id="dialog-body" class="dialog-body"></div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Confirm Reset -->
+  <dialog id="reset-dialog" aria-labelledby="reset-dialog-title" class="confirm-dialog">
+    <h1 id="reset-dialog-title">Очистить все записи голосований?</h1>
+    <p class="panel-sub">Все попытки голосования и граф связей будут удалены без возможности восстановления.</p>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="btn btn-secondary" autofocus>Отмена</button>
+      <button type="submit" value="confirm" class="btn btn-danger">Удалить всё</button>
+    </form>
+  </dialog>
+
+  <script type="module" src="/admin/admin.js"></script>
+</body>
+</html>

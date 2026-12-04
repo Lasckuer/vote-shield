@@ -1,0 +1,86 @@
+import express from 'express';
+import { issueChallenge } from '../engine/challenge.js';
+import { extractClientIp } from '../engine/layers/network.js';
+import { generateClientId, signCookieToken, verifyCookieToken } from '../engine/layers/storage.js';
+import { evaluateVoteAttempt } from '../engine/index.js';
+
+export function createVoteRouter({ repo, secretKey, dnsResolver }) {
+  const router = express.Router();
+
+  function ensureClientCookie(req, res) {
+    const existing = verifyCookieToken(req.cookies?.vs_cid, secretKey);
+    if (existing.valid) return existing.id;
+    const newId = generateClientId();
+    const signed = signCookieToken(newId, secretKey);
+    res.cookie('vs_cid', signed, {
+      httpOnly: true,
+      sameSite: 'lax',
+      maxAge: 365 * 24 * 60 * 60 * 1000,
+      path: '/',
+    });
+    return newId;
+  }
+
+  router.get('/challenge', (req, res) => {
+    const settings = repo.getSettings();
+    const net = extractClientIp(req, settings.trustProxyHeaders);
+    ensureClientCookie(req, res);
+    const challenge = issueChallenge(repo, {
+      ip: net.ip,
+      difficulty: Number(settings.powDifficulty ?? 3),
+      secretKey,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      nonce: challenge.nonce,
+      sig: challenge.sig,
+      difficulty: challenge.difficulty,
+      expiresAt: challenge.expiresAt,
+    });
+  });
+
+  router.post('/vote', async (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      if (typeof body.email !== 'string' || !body.email.trim()) {
+        return res.status(400).json({
+          ok: false,
+          accepted: false,
+          message: 'Введите адрес электронной почты.',
+        });
+      }
+
+      const settings = repo.getSettings();
+      const result = await evaluateVoteAttempt({
+        req,
+        body,
+        repo,
+        settings,
+        secretKey,
+        dnsResolver,
+      });
+
+      // Ensure HttpOnly tracking cookie is persisted on the client
+      ensureClientCookie(req, res);
+
+      if (result.userVisibleResult === 'rejected') {
+        return res.status(403).json({
+          ok: false,
+          accepted: false,
+          message: 'Голос не принят: система защиты зафиксировала подозрительную активность.',
+        });
+      }
+
+      // Note: In silent_block mode, intentionally return the exact same response as an accepted vote.
+      return res.status(200).json({
+        ok: true,
+        accepted: true,
+        message: 'Ваш голос принят',
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  return router;
+}
