@@ -40,7 +40,7 @@ export function createApp(overrides = {}) {
   app.use(express.json({ limit: '256kb' }));
   app.use(cookieParser());
 
-  app.get('/api/health', (req, res) => {
+  app.get('/api/health', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!repo) {
       return res.status(503).json({
@@ -48,6 +48,20 @@ export function createApp(overrides = {}) {
         storage: 'unconfigured',
         error: 'Supabase не настроен: задайте SUPABASE_URL и SUPABASE_SERVICE_ROLE_KEY в переменных окружения.',
       });
+    }
+    if (req.query.check === 'db') {
+      try {
+        await repo.getSettings();
+        return res.json({ ok: true, storage: repo.backend || 'custom', dbReachable: true });
+      } catch (err) {
+        console.error('[VoteShield] Health DB check failed:', err);
+        return res.status(503).json({
+          ok: false,
+          storage: repo.backend || 'custom',
+          dbReachable: false,
+          error: err?.message || 'Ошибка подключения к базе данных',
+        });
+      }
     }
     return res.json({ ok: true, storage: repo.backend || 'custom' });
   });
@@ -118,7 +132,9 @@ export function startServer(overrides = {}) {
 }
 
 const isDirectRun =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  !process.env.VERCEL &&
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectRun) {
   startServer()
@@ -137,10 +153,18 @@ if (isDirectRun) {
 const vercelApp = express();
 let cachedApp = null;
 vercelApp.use((req, res, next) => {
-  if (!cachedApp) {
-    cachedApp = createApp().app;
+  try {
+    if (!cachedApp) {
+      cachedApp = createApp().app;
+    }
+    return cachedApp(req, res, next);
+  } catch (err) {
+    console.error('[VoteShield] Initialization error:', err);
+    return res.status(500).json({
+      ok: false,
+      error: `Ошибка инициализации сервера: ${err?.message || 'unknown error'}`,
+    });
   }
-  return cachedApp(req, res, next);
 });
 
 export default vercelApp;

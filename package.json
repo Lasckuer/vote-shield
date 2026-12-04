@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "description": "Anti-fraud voting system with 6-layer protection, web admin panel, and Electron desktop app",
   "type": "module",
-  "main": "desktop/main.cjs",
+  "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
     "desktop": "electron desktop/main.cjs",
