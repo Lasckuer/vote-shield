@@ -103,3 +103,26 @@ ALTER TABLE public.graph_nodes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.graph_edges ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.admin_sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.email_otps ENABLE ROW LEVEL SECURITY;
+
+-- Явно выдаём права роли service_role и закрываем доступ для anon / authenticated
+GRANT USAGE ON SCHEMA public TO service_role;
+GRANT ALL ON TABLE
+  public.settings,
+  public.challenges,
+  public.votes,
+  public.graph_nodes,
+  public.graph_edges,
+  public.admin_sessions,
+  public.email_otps
+TO service_role;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
+
+REVOKE ALL ON TABLE
+  public.settings,
+  public.challenges,
+  public.votes,
+  public.graph_nodes,
+  public.graph_edges,
+  public.admin_sessions,
+  public.email_otps
+FROM anon, authenticated;
