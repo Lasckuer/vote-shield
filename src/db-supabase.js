@@ -39,6 +39,10 @@ export function createSupabaseRepo({ supabaseUrl, supabaseKey, client } = {}) {
       auth: { persistSession: false, autoRefreshToken: false },
     });
 
+  const SETTINGS_CACHE_TTL_MS = 20_000;
+  let cachedSettings = null;
+  let cachedSettingsAt = 0;
+
   return {
     backend: 'supabase',
     supabase,
@@ -47,21 +51,31 @@ export function createSupabaseRepo({ supabaseUrl, supabaseKey, client } = {}) {
       // Stateless HTTPS client: nothing to close
     },
 
-    async getSettings() {
+    async getSettings({ bypassCache = false } = {}) {
+      if (!bypassCache && cachedSettings && Date.now() - cachedSettingsAt < SETTINGS_CACHE_TTL_MS) {
+        return cachedSettings;
+      }
       const { data } = unwrap(
         await supabase.from('settings').select('value').eq('key', 'app_settings').maybeSingle(),
         'getSettings'
       );
-      if (!data) return mergeSettings({});
-      try {
-        return mergeSettings(JSON.parse(data.value));
-      } catch {
-        return mergeSettings({});
+      let resolved;
+      if (!data) {
+        resolved = mergeSettings({});
+      } else {
+        try {
+          resolved = mergeSettings(JSON.parse(data.value));
+        } catch {
+          resolved = mergeSettings({});
+        }
       }
+      cachedSettings = resolved;
+      cachedSettingsAt = Date.now();
+      return resolved;
     },
 
     async saveSettings(partial) {
-      const current = await this.getSettings();
+      const current = await this.getSettings({ bypassCache: true });
       const next = mergeSettings({
         ...current,
         ...partial,
@@ -76,6 +90,8 @@ export function createSupabaseRepo({ supabaseUrl, supabaseKey, client } = {}) {
           .upsert({ key: 'app_settings', value: JSON.stringify(next) }, { onConflict: 'key' }),
         'saveSettings'
       );
+      cachedSettings = next;
+      cachedSettingsAt = Date.now();
       return next;
     },
 

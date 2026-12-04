@@ -123,21 +123,21 @@ export async function recordGraphForVote(repo, voteId, entities, nowMs) {
       nowMs,
     }));
 
-  if (typeof repo.upsertGraphNodes === 'function') {
-    await repo.upsertGraphNodes(nodes);
-  } else {
-    for (const node of nodes) {
-      await repo.upsertGraphNode(node);
-    }
-  }
+  const writeNodes =
+    typeof repo.upsertGraphNodes === 'function'
+      ? repo.upsertGraphNodes(nodes)
+      : (async () => {
+          for (const node of nodes) await repo.upsertGraphNode(node);
+        })();
 
-  if (typeof repo.insertGraphEdges === 'function') {
-    await repo.insertGraphEdges(edges);
-  } else {
-    for (const edge of edges) {
-      await repo.insertGraphEdge(edge);
-    }
-  }
+  const writeEdges =
+    typeof repo.insertGraphEdges === 'function'
+      ? repo.insertGraphEdges(edges)
+      : (async () => {
+          for (const edge of edges) await repo.insertGraphEdge(edge);
+        })();
+
+  await Promise.all([writeNodes, writeEdges]);
 }
 
 export async function buildAdminGraphView(repo) {

@@ -107,15 +107,23 @@ export function createApp(overrides = {}) {
 
   app.use(express.static(publicDir, { extensions: ['html'] }));
 
+  const HTML_EDGE_CACHE = 'public, max-age=0, s-maxage=3600, stale-while-revalidate=86400';
+
   app.get('/', (req, res) => {
     const file = VOTE_INDEX_CANDIDATES.find((p) => fs.existsSync(p));
-    if (file) return res.sendFile(file);
+    if (file) {
+      res.setHeader('Cache-Control', HTML_EDGE_CACHE);
+      return res.sendFile(file);
+    }
     return res.redirect(307, '/index.html');
   });
 
   app.get(['/admin', '/admin/'], (req, res) => {
     const file = ADMIN_INDEX_CANDIDATES.find((p) => fs.existsSync(p));
-    if (file) return res.sendFile(file);
+    if (file) {
+      res.setHeader('Cache-Control', HTML_EDGE_CACHE);
+      return res.sendFile(file);
+    }
     return res.redirect(307, '/admin/index.html');
   });
 

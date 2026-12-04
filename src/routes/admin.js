@@ -181,7 +181,7 @@ export function createAdminRouter({ repo, adminPassword, autoAdminToken }) {
     try {
       res.setHeader('Cache-Control', 'no-store');
       res.json({
-        settings: await repo.getSettings(),
+        settings: await repo.getSettings({ bypassCache: true }),
         layersMeta: LAYERS,
       });
     } catch (err) {

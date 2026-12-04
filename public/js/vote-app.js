@@ -102,6 +102,7 @@ const behaviorTracker = createBehaviorTracker({
 });
 
 let cachedChallenge = null;
+let cachedPow = null; // { nonce, promise }
 let cachedFingerprintPromise = null;
 let cachedStoragePromise = null;
 let cachedGeoPromise = null;
@@ -110,6 +111,11 @@ async function fetchChallenge() {
   const res = await fetch('/api/challenge', { credentials: 'same-origin', cache: 'no-store' });
   if (!res.ok) throw new Error('Не удалось получить защитный токен');
   cachedChallenge = await res.json();
+  // Pre-solve PoW in the background while the user fills the email field
+  cachedPow = {
+    nonce: cachedChallenge.nonce,
+    promise: solvePow(cachedChallenge.nonce, cachedChallenge.difficulty),
+  };
   return cachedChallenge;
 }
 
@@ -170,7 +176,7 @@ async function solvePow(nonce, difficulty) {
   for (let i = 0; i < 2_000_000; i++) {
     const hash = await sha256Hex(`${nonce}:${i}`);
     if (hash.startsWith(prefix)) return String(i);
-    if (i > 0 && i % 400 === 0) {
+    if (i > 0 && i % 250 === 0) {
       await new Promise((r) => setTimeout(r, 0));
     }
   }
@@ -214,13 +220,16 @@ form.addEventListener('submit', async (event) => {
   try {
     // Ensure fresh challenge
     let ch = cachedChallenge;
+    let powPromise = cachedPow && ch && cachedPow.nonce === ch.nonce ? cachedPow.promise : null;
     if (!ch || Date.now() >= ch.expiresAt - 5000) {
       ch = await fetchChallenge();
+      powPromise = cachedPow?.nonce === ch.nonce ? cachedPow.promise : null;
     }
     cachedChallenge = null;
+    cachedPow = null;
 
     const [solution, fingerprint, storage, geoEnv] = await Promise.all([
-      solvePow(ch.nonce, ch.difficulty),
+      powPromise || solvePow(ch.nonce, ch.difficulty),
       cachedFingerprintPromise || collectFingerprint(),
       cachedStoragePromise || collectStorageSignals(),
       cachedGeoPromise || collectGeoEnvSignals(),

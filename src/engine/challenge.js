@@ -4,12 +4,23 @@ export function signNonce(nonce, secretKey) {
   return crypto.createHmac('sha256', secretKey).update(String(nonce)).digest('hex').slice(0, 32);
 }
 
+let lastPruneAt = 0;
+const PRUNE_INTERVAL_MS = 60 * 1000;
+
 export async function issueChallenge(repo, { ip, difficulty = 3, secretKey, ttlMs = 5 * 60 * 1000 }) {
-  await repo.pruneChallenges();
   const nonce = crypto.randomBytes(16).toString('hex');
   const createdAt = Date.now();
   const expiresAt = createdAt + ttlMs;
-  await repo.insertChallenge({ nonce, ip, difficulty, createdAt, expiresAt });
+  const shouldPrune = createdAt - lastPruneAt >= PRUNE_INTERVAL_MS;
+  if (shouldPrune) {
+    lastPruneAt = createdAt;
+    await Promise.all([
+      repo.insertChallenge({ nonce, ip, difficulty, createdAt, expiresAt }),
+      repo.pruneChallenges().catch(() => {}),
+    ]);
+  } else {
+    await repo.insertChallenge({ nonce, ip, difficulty, createdAt, expiresAt });
+  }
   return {
     nonce,
     sig: signNonce(nonce, secretKey),
