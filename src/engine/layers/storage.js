@@ -24,7 +24,7 @@ export function generateClientId() {
   return crypto.randomBytes(12).toString('hex');
 }
 
-export function runStorageLayer({ req, body, repo, secretKey, issuedCookieId = null }) {
+export async function runStorageLayer({ req, body, repo, secretKey, issuedCookieId = null }) {
   const checks = [];
   let rawScore = 0;
 
@@ -43,7 +43,7 @@ export function runStorageLayer({ req, body, repo, secretKey, issuedCookieId = n
   const primaryStorageToken = localStorageId || indexedDbId || cacheId || sessionStorageId || cookieId || null;
 
   // 1. Check if ANY storage token (cookie, localStorage, sessionStorage, IndexedDB, Cache) already voted
-  const priorMatches = repo.findVotesByStorageTokens(allTokens);
+  const priorMatches = await repo.findVotesByStorageTokens(allTokens);
   if (priorMatches.length > 0) {
     const pts = 50;
     rawScore += pts;

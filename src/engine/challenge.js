@@ -4,12 +4,12 @@ export function signNonce(nonce, secretKey) {
   return crypto.createHmac('sha256', secretKey).update(String(nonce)).digest('hex').slice(0, 32);
 }
 
-export function issueChallenge(repo, { ip, difficulty = 3, secretKey, ttlMs = 5 * 60 * 1000 }) {
-  repo.pruneChallenges();
+export async function issueChallenge(repo, { ip, difficulty = 3, secretKey, ttlMs = 5 * 60 * 1000 }) {
+  await repo.pruneChallenges();
   const nonce = crypto.randomBytes(16).toString('hex');
   const createdAt = Date.now();
   const expiresAt = createdAt + ttlMs;
-  repo.insertChallenge({ nonce, ip, difficulty, createdAt, expiresAt });
+  await repo.insertChallenge({ nonce, ip, difficulty, createdAt, expiresAt });
   return {
     nonce,
     sig: signNonce(nonce, secretKey),
@@ -26,7 +26,7 @@ export function verifyPowHash(nonce, solution, difficulty) {
   return hash.startsWith('0'.repeat(difficulty));
 }
 
-export function verifyChallenge(repo, { challenge, ip, secretKey }) {
+export async function verifyChallenge(repo, { challenge, ip, secretKey }) {
   if (
     !challenge ||
     typeof challenge !== 'object' ||
@@ -55,7 +55,7 @@ export function verifyChallenge(repo, { challenge, ip, secretKey }) {
     };
   }
 
-  const consumed = repo.consumeChallenge(challenge.nonce);
+  const consumed = await repo.consumeChallenge(challenge.nonce);
   if (consumed.status !== 'ok') {
     const messages = {
       missing: 'Челлендж не найден на сервере',

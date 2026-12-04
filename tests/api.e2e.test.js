@@ -96,7 +96,14 @@ test('Full E2E flow: public voting, silent_block vs hard_block, admin auth, insp
 
   try {
     // Make PoW fast for tests
-    srv.repo.saveSettings({ powDifficulty: 2 });
+    await srv.repo.saveSettings({ powDifficulty: 2 });
+
+    // Health endpoint reports active backend
+    const healthRes = await fetch(`${srv.url}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const healthData = await healthRes.json();
+    assert.equal(healthData.ok, true);
+    assert.equal(healthData.storage, 'sqlite');
 
     // 1. Public pages render
     const homeRes = await fetch(`${srv.url}/`);
@@ -271,7 +278,7 @@ test('Full E2E flow: public voting, silent_block vs hard_block, admin auth, insp
     assert.notEqual(fuzzNonceRes.status, 500);
 
     // Direct POST without prior cookie persists issued vs_cid cookie so replay is caught on attempt 2
-    srv.repo.saveSettings({ blockMode: 'silent_block' });
+    await srv.repo.saveSettings({ blockMode: 'silent_block' });
     const directVote1 = await fetch(`${srv.url}/api/vote`, {
       method: 'POST',
       headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/json', 'X-Forwarded-For': '198.18.20.1' },
@@ -315,7 +322,7 @@ test('Full E2E flow: public voting, silent_block vs hard_block, admin auth, insp
     assert.equal(rateLimitedLogin.status, 429);
   } finally {
     await new Promise((resolve) => srv.server.close(resolve));
-    srv.repo.close();
+    await srv.repo.close();
   }
 });
 

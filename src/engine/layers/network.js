@@ -106,7 +106,7 @@ export async function runNetworkLayer({ req, body, repo, settings, secretKey }) 
   const ua = String(headers['user-agent'] || '');
 
   // 1. Single-use PoW challenge verification
-  const challengeResult = verifyChallenge(repo, {
+  const challengeResult = await verifyChallenge(repo, {
     challenge: body.challenge,
     ip: net.ip,
     secretKey,
@@ -140,8 +140,10 @@ export async function runNetworkLayer({ req, body, repo, settings, secretKey }) 
   // 2. Sliding-window rate limit (IP & Subnet)
   const windowMs = Math.max(10, Number(settings.rateLimitWindowSec || 60)) * 1000;
   const sinceMs = Date.now() - windowMs;
-  const recentIpCount = repo.countRecentVotesByIp(net.ip, sinceMs);
-  const recentSubnetCount = repo.countRecentVotesBySubnet(net.subnet, sinceMs);
+  const [recentIpCount, recentSubnetCount] = await Promise.all([
+    repo.countRecentVotesByIp(net.ip, sinceMs),
+    repo.countRecentVotesBySubnet(net.subnet, sinceMs),
+  ]);
 
   const ipLimitExceeded = recentIpCount >= Number(settings.rateLimitMaxPerIp || 3);
   const subnetLimitExceeded = recentSubnetCount >= Number(settings.rateLimitMaxPerSubnet || 6);

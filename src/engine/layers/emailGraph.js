@@ -304,8 +304,24 @@ export async function runEmailGraphLayer({
     });
   }
 
-  // 4. Canonical email duplicate check (catches exact duplicate + Gmail dots/+tags/googlemail!)
-  const duplicateVotes = repo.findVotesByCanonicalEmail(parsed.canonicalEmail);
+  // 4. Canonical email duplicate check & 5. Graph / pattern analysis (in parallel)
+  const entities = extractGraphEntities({
+    canonicalEmail: parsed.canonicalEmail,
+    ip: networkContext?.ip,
+    subnet: networkContext?.subnet,
+    deviceHash: fingerprintContext?.deviceHash,
+    canvasHash: fingerprintContext?.canvasHash,
+    storageToken: storageContext?.storageToken,
+    cookieToken: storageContext?.cookieToken,
+    emailPrefixPattern: parsed.prefixPattern,
+  });
+
+  const [duplicateVotes, graphAnalysis, rawPatternMatches] = await Promise.all([
+    repo.findVotesByCanonicalEmail(parsed.canonicalEmail),
+    analyzeGraphCluster(repo, entities, parsed.canonicalEmail),
+    parsed.prefixPattern ? repo.findVotesByPrefixPattern(parsed.prefixPattern) : Promise.resolve([]),
+  ]);
+
   if (duplicateVotes.length > 0) {
     const pts = 65;
     rawScore += pts;
@@ -336,21 +352,7 @@ export async function runEmailGraphLayer({
   }
 
   // 5. Sequential/bot email pattern + Multi-hop Entity Relation Graph
-  const entities = extractGraphEntities({
-    canonicalEmail: parsed.canonicalEmail,
-    ip: networkContext?.ip,
-    subnet: networkContext?.subnet,
-    deviceHash: fingerprintContext?.deviceHash,
-    canvasHash: fingerprintContext?.canvasHash,
-    storageToken: storageContext?.storageToken,
-    cookieToken: storageContext?.cookieToken,
-    emailPrefixPattern: parsed.prefixPattern,
-  });
-
-  const graphAnalysis = analyzeGraphCluster(repo, entities, parsed.canonicalEmail);
-  const patternMatches = parsed.prefixPattern
-    ? repo.findVotesByPrefixPattern(parsed.prefixPattern).filter((v) => v.canonical_email !== parsed.canonicalEmail)
-    : [];
+  const patternMatches = rawPatternMatches.filter((v) => v.canonical_email !== parsed.canonicalEmail);
 
   const graphIssues = [];
   let graphPts = 0;

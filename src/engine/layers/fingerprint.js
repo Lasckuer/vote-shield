@@ -33,7 +33,7 @@ export function computeDeviceHashes(fp) {
   return { deviceHash, canvasHash, webglHash, audioHash };
 }
 
-export function runFingerprintLayer({ body, req, repo }) {
+export async function runFingerprintLayer({ body, req, repo }) {
   const checks = [];
   let rawScore = 0;
   const fp = body.fingerprint;
@@ -128,7 +128,7 @@ export function runFingerprintLayer({ body, req, repo }) {
   }
 
   // 3. Exact device fingerprint reuse across previous votes (catches incognito & new email!)
-  const exactMatches = repo.findVotesByDeviceHash(hashes.deviceHash);
+  const exactMatches = await repo.findVotesByDeviceHash(hashes.deviceHash);
   if (exactMatches.length > 0) {
     const pts = 45;
     rawScore += pts;
@@ -146,7 +146,7 @@ export function runFingerprintLayer({ body, req, repo }) {
     });
   } else {
     // 4. Fuzzy hardware/Canvas/WebGL/Audio partial match (catches browser-switch or canvas noise)
-    const partialMatches = repo.findVotesByHardwareSignals(hashes);
+    const partialMatches = await repo.findVotesByHardwareSignals(hashes);
     let bestOverlap = 0;
     let bestMatch = null;
     for (const m of partialMatches) {

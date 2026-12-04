@@ -200,8 +200,12 @@ export function runGeoEnvLayer({ req, body, networkContext, settings = {} }) {
   }
 
   // 4. GeoIP country/timezone vs browser timezone coherence (from external GeoIP API or trusted reverse-proxy headers)
-  const proxyCountry = trustProxyHeaders ? headers['cf-ipcountry'] || headers['x-geo-country'] || '' : '';
-  const proxyTimezone = trustProxyHeaders ? headers['x-geo-timezone'] || '' : '';
+  const proxyCountry = trustProxyHeaders
+    ? headers['cf-ipcountry'] || headers['x-vercel-ip-country'] || headers['x-geo-country'] || ''
+    : '';
+  const proxyTimezone = trustProxyHeaders
+    ? headers['x-geo-timezone'] || headers['x-vercel-ip-timezone'] || ''
+    : '';
   const geoCountry = (externalIntel?.countryCode || proxyCountry).toString().toUpperCase();
   const geoTimezone = (externalIntel?.timezone || proxyTimezone).toString().trim();
 

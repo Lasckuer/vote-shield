@@ -40,14 +40,14 @@ const mockDnsTimeout = {
   },
 };
 
-function makeCleanSubmission(repo, overrides = {}) {
+async function makeCleanSubmission(repo, overrides = {}) {
   const ip = overrides.ip || '198.18.0.10';
   const cookieId = overrides.cookieId || `cid_${Math.random().toString(16).slice(2, 12)}`;
   const storageId = overrides.storageId || `st_${Math.random().toString(16).slice(2, 12)}`;
   const tz = overrides.timezone || 'Europe/Moscow';
   const tzOffset = overrides.timezoneOffset ?? getExpectedJsOffsetMinutes(tz);
 
-  const ch = issueChallenge(repo, { ip, difficulty: 2, secretKey: SECRET });
+  const ch = await issueChallenge(repo, { ip, difficulty: 2, secretKey: SECRET });
   const solution = solvePowSync(ch.nonce, 2);
 
   const req = {
@@ -154,8 +154,8 @@ function getCheck(result, layerId, checkId) {
 test('Clean legitimate human vote passes all 6 layers with 0 risk score', async () => {
   const repo = initDatabase(':memory:');
   try {
-    const settings = repo.saveSettings({ powDifficulty: 2 });
-    const { req, body } = makeCleanSubmission(repo);
+    const settings = await repo.saveSettings({ powDifficulty: 2 });
+    const { req, body } = await makeCleanSubmission(repo);
     const res = await evaluateVoteAttempt({ req, body, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
 
     assert.equal(res.verdict, 'accepted');
@@ -165,17 +165,17 @@ test('Clean legitimate human vote passes all 6 layers with 0 risk score', async 
     assert.equal(res.failedLayers, 0);
     assert.equal(res.primaryBlockingLayer, null);
   } finally {
-    repo.close();
+    await repo.close();
   }
 });
 
 test('Layer 1 (Network): catches missing PoW, replay, Tor/VPN CIDR, bot UA, and rate limit', async () => {
   const repo = initDatabase(':memory:');
   try {
-    const settings = repo.saveSettings({ powDifficulty: 2, rateLimitMaxPerIp: 2 });
+    const settings = await repo.saveSettings({ powDifficulty: 2, rateLimitMaxPerIp: 2 });
 
     // 1. Tor exit IP + curl UA + missing challenge
-    const sub1 = makeCleanSubmission(repo, {
+    const sub1 = await makeCleanSubmission(repo, {
       ip: '185.220.101.42',
       challenge: null,
       headers: { 'user-agent': 'curl/8.4.0', 'accept-language': '', 'sec-fetch-site': '', 'sec-fetch-mode': '' },
@@ -188,7 +188,7 @@ test('Layer 1 (Network): catches missing PoW, replay, Tor/VPN CIDR, bot UA, and 
     assert.equal(getCheck(r1, 'network', 'http_headers').status, 'fail');
 
     // 2. PoW replay attempt
-    const sub2 = makeCleanSubmission(repo, { ip: '198.18.0.21' });
+    const sub2 = await makeCleanSubmission(repo, { ip: '198.18.0.21' });
     const r2a = await evaluateVoteAttempt({ ...sub2, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
     assert.equal(getCheck(r2a, 'network', 'pow_challenge').status, 'pass');
     const r2b = await evaluateVoteAttempt({ ...sub2, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
@@ -196,21 +196,21 @@ test('Layer 1 (Network): catches missing PoW, replay, Tor/VPN CIDR, bot UA, and 
     assert.equal(getCheck(r2b, 'network', 'pow_challenge').evidence.code, 'reused');
 
     // 3. Rate limit exceeded on 3rd request from same IP
-    const sub3 = makeCleanSubmission(repo, { ip: '198.18.0.21' });
+    const sub3 = await makeCleanSubmission(repo, { ip: '198.18.0.21' });
     const r3 = await evaluateVoteAttempt({ ...sub3, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
     assert.equal(getCheck(r3, 'network', 'rate_limit').status, 'fail');
   } finally {
-    repo.close();
+    await repo.close();
   }
 });
 
 test('Layer 2 (Fingerprint): catches webdriver/SwiftShader headless and same-PC incognito retry', async () => {
   const repo = initDatabase(':memory:');
   try {
-    const settings = repo.saveSettings({ powDifficulty: 2 });
+    const settings = await repo.saveSettings({ powDifficulty: 2 });
 
     // 1. Headless Playwright/SwiftShader
-    const botSub = makeCleanSubmission(repo, {
+    const botSub = await makeCleanSubmission(repo, {
       ip: '198.18.1.1',
       renderer: 'Google SwiftShader',
       automation: { webdriver: true, botGlobals: ['__playwright'], tamperedPrototypes: true },
@@ -224,7 +224,7 @@ test('Layer 2 (Fingerprint): catches webdriver/SwiftShader headless and same-PC 
     const sharedWebgl = 'webgl_identical_pc';
     const sharedAudio = 'audio_identical_pc';
 
-    const first = makeCleanSubmission(repo, {
+    const first = await makeCleanSubmission(repo, {
       ip: '198.18.2.1',
       email: 'real1@example.com',
       canvasHash: sharedCanvas,
@@ -234,7 +234,7 @@ test('Layer 2 (Fingerprint): catches webdriver/SwiftShader headless and same-PC 
     const rFirst = await evaluateVoteAttempt({ ...first, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
     assert.equal(rFirst.verdict, 'accepted');
 
-    const second = makeCleanSubmission(repo, {
+    const second = await makeCleanSubmission(repo, {
       ip: '198.18.9.99', // changed IP!
       email: 'real2@example.com', // new email!
       canvasHash: sharedCanvas,
@@ -246,22 +246,22 @@ test('Layer 2 (Fingerprint): catches webdriver/SwiftShader headless and same-PC 
     assert.equal(getCheck(rSecond, 'fingerprint', 'device_reuse').status, 'fail');
     assert.equal(rSecond.verdict, 'silent_blocked');
   } finally {
-    repo.close();
+    await repo.close();
   }
 });
 
 test('Layer 3 (Storage): catches reused tokens and partial storage clearing desync', async () => {
   const repo = initDatabase(':memory:');
   try {
-    const settings = repo.saveSettings({ powDifficulty: 2 });
+    const settings = await repo.saveSettings({ powDifficulty: 2 });
     const sharedToken = 'persistent_tok_abc123';
 
-    const first = makeCleanSubmission(repo, { ip: '198.18.3.1', storageId: sharedToken });
+    const first = await makeCleanSubmission(repo, { ip: '198.18.3.1', storageId: sharedToken });
     const r1 = await evaluateVoteAttempt({ ...first, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
     assert.equal(r1.verdict, 'accepted');
 
     // Second vote: attacker cleared localStorage (got new ID), but IndexedDB still has old token -> desync + reuse!
-    const second = makeCleanSubmission(repo, {
+    const second = await makeCleanSubmission(repo, {
       ip: '198.18.3.2',
       storage: {
         localStorageId: 'brand_new_local_tok',
@@ -279,16 +279,16 @@ test('Layer 3 (Storage): catches reused tokens and partial storage clearing desy
     assert.equal(getCheck(r2, 'storage', 'storage_desync').status, 'fail');
     assert.equal(r2.verdict, 'silent_blocked');
   } finally {
-    repo.close();
+    await repo.close();
   }
 });
 
 test('Layer 4 (Geo/Env): catches spoofed timezone offset, locale mismatch, WebRTC IP leak, and GeoIP mismatch', async () => {
   const repo = initDatabase(':memory:');
   try {
-    const settings = repo.saveSettings({ powDifficulty: 2 });
+    const settings = await repo.saveSettings({ powDifficulty: 2 });
 
-    const sub = makeCleanSubmission(repo, {
+    const sub = await makeCleanSubmission(repo, {
       ip: '93.184.216.10',
       headers: {
         'accept-language': 'ru-RU,ru;q=0.9',
@@ -311,16 +311,16 @@ test('Layer 4 (Geo/Env): catches spoofed timezone offset, locale mismatch, WebRT
     assert.equal(res.verdict, 'silent_blocked');
     assert.equal(res.primaryBlockingLayer, 'geo_env');
   } finally {
-    repo.close();
+    await repo.close();
   }
 });
 
 test('Layer 5 (Behavior): catches honeypot, instant submit, untrusted event, robotic typing, and linear mouse', async () => {
   const repo = initDatabase(':memory:');
   try {
-    const settings = repo.saveSettings({ powDifficulty: 2 });
+    const settings = await repo.saveSettings({ powDifficulty: 2 });
 
-    const sub = makeCleanSubmission(repo, {
+    const sub = await makeCleanSubmission(repo, {
       ip: '198.18.5.1',
       website: 'http://spam-bot.invalid',
       behavior: {
@@ -351,7 +351,7 @@ test('Layer 5 (Behavior): catches honeypot, instant submit, untrusted event, rob
     assert.equal(res.verdict, 'silent_blocked');
     assert.equal(res.primaryBlockingLayer, 'behavior');
   } finally {
-    repo.close();
+    await repo.close();
   }
 });
 
@@ -370,16 +370,16 @@ test('Layer 6 (Email & Graph): normalizes aliases, catches disposable/NXDOMAIN, 
 
   const repo = initDatabase(':memory:');
   try {
-    const settings = repo.saveSettings({ powDifficulty: 2 });
+    const settings = await repo.saveSettings({ powDifficulty: 2 });
 
     // 1. Disposable email
-    const dispSub = makeCleanSubmission(repo, { ip: '198.18.6.1', email: 'throwaway@mailinator.com' });
+    const dispSub = await makeCleanSubmission(repo, { ip: '198.18.6.1', email: 'throwaway@mailinator.com' });
     const rDisp = await evaluateVoteAttempt({ ...dispSub, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
     assert.equal(getCheck(rDisp, 'email_graph', 'disposable_email').status, 'fail');
     assert.equal(rDisp.verdict, 'silent_blocked');
 
     // 2. Non-existent DNS domain fails MX check; empty MX falls back to A record; DNS timeout degrades gracefully
-    const badMxSub = makeCleanSubmission(repo, { ip: '198.18.6.2', email: 'nobody@nonexistent-domain-xyz.test' });
+    const badMxSub = await makeCleanSubmission(repo, { ip: '198.18.6.2', email: 'nobody@nonexistent-domain-xyz.test' });
     const rBadMx = await evaluateVoteAttempt({ ...badMxSub, repo, settings, secretKey: SECRET, dnsResolver: mockDnsNotFound });
     assert.equal(getCheck(rBadMx, 'email_graph', 'dns_mx').status, 'fail');
 
@@ -387,24 +387,24 @@ test('Layer 6 (Email & Graph): normalizes aliases, catches disposable/NXDOMAIN, 
       resolveMx: async () => [],
       resolve4: async () => ['93.184.216.34'],
     };
-    const emptyMxSub = makeCleanSubmission(repo, { ip: '198.18.6.4', email: 'afallback@example.net' });
+    const emptyMxSub = await makeCleanSubmission(repo, { ip: '198.18.6.4', email: 'afallback@example.net' });
     const rEmptyMx = await evaluateVoteAttempt({ ...emptyMxSub, repo, settings, secretKey: SECRET, dnsResolver: emptyMxFallbackResolver });
     assert.equal(getCheck(rEmptyMx, 'email_graph', 'dns_mx').status, 'pass');
     assert.equal(rEmptyMx.riskScore, 0);
 
-    const timeoutSub = makeCleanSubmission(repo, { ip: '198.18.6.3', email: 'validuser@example.org' });
+    const timeoutSub = await makeCleanSubmission(repo, { ip: '198.18.6.3', email: 'validuser@example.org' });
     const rTimeout = await evaluateVoteAttempt({ ...timeoutSub, repo, settings, secretKey: SECRET, dnsResolver: mockDnsTimeout });
     assert.equal(getCheck(rTimeout, 'email_graph', 'dns_mx').status, 'pass');
     assert.equal(rTimeout.verdict, 'accepted');
 
     // 3. Ordinary Gmail dot (ivan.petrov@gmail.com) gets 0 risk on first vote, while alias duplicate bypass is caught
-    const g1 = makeCleanSubmission(repo, { ip: '198.18.6.10', email: 'ivan.petrov@gmail.com' });
+    const g1 = await makeCleanSubmission(repo, { ip: '198.18.6.10', email: 'ivan.petrov@gmail.com' });
     const rG1 = await evaluateVoteAttempt({ ...g1, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
     assert.equal(rG1.verdict, 'accepted');
     assert.equal(rG1.riskScore, 0);
     assert.equal(rG1.passedLayers, 6);
 
-    const g2 = makeCleanSubmission(repo, { ip: '198.18.6.11', email: 'i.v.a.npetrov+vote2@googlemail.com' });
+    const g2 = await makeCleanSubmission(repo, { ip: '198.18.6.11', email: 'i.v.a.npetrov+vote2@googlemail.com' });
     const rG2 = await evaluateVoteAttempt({ ...g2, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
     const dupCheck = getCheck(rG2, 'email_graph', 'canonical_duplicate');
     assert.equal(dupCheck.status, 'fail');
@@ -412,17 +412,17 @@ test('Layer 6 (Email & Graph): normalizes aliases, catches disposable/NXDOMAIN, 
     assert.equal(rG2.verdict, 'silent_blocked');
 
     // 4. Multi-hop graph ring: A(ipA, devA) -> B(ipB, devA) -> C(ipB, devC)
-    const ringA = makeCleanSubmission(repo, { ip: '198.18.7.1', email: 'ring_a@example.com' });
+    const ringA = await makeCleanSubmission(repo, { ip: '198.18.7.1', email: 'ring_a@example.com' });
     await evaluateVoteAttempt({ ...ringA, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
 
-    const ringB = makeCleanSubmission(repo, {
+    const ringB = await makeCleanSubmission(repo, {
       ip: '198.18.7.2',
       email: 'ring_b@example.com',
       fingerprint: ringA.body.fingerprint,
     });
     await evaluateVoteAttempt({ ...ringB, repo, settings, secretKey: SECRET, dnsResolver: mockDnsOk });
 
-    const ringC = makeCleanSubmission(repo, {
+    const ringC = await makeCleanSubmission(repo, {
       ip: '198.18.7.2', // shares IP with ringB, which shared device with ringA!
       email: 'ring_c@example.com',
     });
@@ -432,17 +432,17 @@ test('Layer 6 (Email & Graph): normalizes aliases, catches disposable/NXDOMAIN, 
     assert.ok(graphChk.evidence.linkedEmails.includes('ring_a@example.com'));
     assert.ok(graphChk.evidence.linkedEmails.includes('ring_b@example.com'));
   } finally {
-    repo.close();
+    await repo.close();
   }
 });
 
 test('Regression: trustProxyHeaders=false blocks geo header spoofing, non-string PoW nonce does not throw, mid-session PoW difficulty increase still accepts issued challenge, and omitted submitTrusted fails', async () => {
   const repo = initDatabase(':memory:');
   try {
-    const settingsNoProxy = repo.saveSettings({ powDifficulty: 2, trustProxyHeaders: false });
+    const settingsNoProxy = await repo.saveSettings({ powDifficulty: 2, trustProxyHeaders: false });
 
     // 1. Spoofed CF-IPCountry ignored when trustProxyHeaders=false
-    const geoSub = makeCleanSubmission(repo, {
+    const geoSub = await makeCleanSubmission(repo, {
       ip: '198.18.8.1',
       headers: { 'cf-ipcountry': 'US', 'x-geo-timezone': 'America/New_York' },
     });
@@ -451,7 +451,7 @@ test('Regression: trustProxyHeaders=false blocks geo header spoofing, non-string
     assert.equal(rGeo.riskScore, 0);
 
     // 2. Non-string PoW nonce/sig handled without throwing TypeError
-    const badNonceSub = makeCleanSubmission(repo, {
+    const badNonceSub = await makeCleanSubmission(repo, {
       ip: '198.18.8.2',
       challenge: { nonce: 12345, sig: ['bad'], solution: '0' },
     });
@@ -459,19 +459,19 @@ test('Regression: trustProxyHeaders=false blocks geo header spoofing, non-string
     assert.equal(getCheck(rBadNonce, 'network', 'pow_challenge').status, 'fail');
 
     // 3. Challenge issued at difficulty 2 still passes if admin raises powDifficulty to 4 before submission
-    const midSub = makeCleanSubmission(repo, { ip: '198.18.8.3' });
-    const harderSettings = repo.saveSettings({ powDifficulty: 4 });
+    const midSub = await makeCleanSubmission(repo, { ip: '198.18.8.3' });
+    const harderSettings = await repo.saveSettings({ powDifficulty: 4 });
     const rMid = await evaluateVoteAttempt({ ...midSub, repo, settings: harderSettings, secretKey: SECRET, dnsResolver: mockDnsOk });
     assert.equal(getCheck(rMid, 'network', 'pow_challenge').status, 'pass');
 
     // 4. Omitted submitTrusted fails event_trust check
-    const untrustedSub = makeCleanSubmission(repo, {
+    const untrustedSub = await makeCleanSubmission(repo, {
       ip: '198.18.8.4',
       behavior: { dwellTimeMs: 4000, mouseMoves: 20, keystrokes: 10 },
     });
     const rUntrusted = await evaluateVoteAttempt({ ...untrustedSub, repo, settings: settingsNoProxy, secretKey: SECRET, dnsResolver: mockDnsOk });
     assert.equal(getCheck(rUntrusted, 'behavior', 'event_trust').status, 'fail');
   } finally {
-    repo.close();
+    await repo.close();
   }
 });

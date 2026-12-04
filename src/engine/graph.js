@@ -17,8 +17,8 @@ export function extractGraphEntities({ canonicalEmail, ip, subnet, deviceHash, c
   return entities;
 }
 
-export function analyzeGraphCluster(repo, entities, currentCanonicalEmail) {
-  const { edges } = repo.getAllGraphData();
+export async function analyzeGraphCluster(repo, entities, currentCanonicalEmail) {
+  const { edges } = await repo.getAllGraphData();
   if (!edges.length || !entities.length) {
     return {
       linkedVoteIds: [],
@@ -103,34 +103,48 @@ export function analyzeGraphCluster(repo, entities, currentCanonicalEmail) {
   };
 }
 
-export function recordGraphForVote(repo, voteId, entities, nowMs) {
+export async function recordGraphForVote(repo, voteId, entities, nowMs) {
   const emailNode = entities.find((e) => e.type === 'email');
   if (!emailNode) return;
 
-  for (const ent of entities) {
-    repo.upsertGraphNode({
-      id: ent.id,
-      type: ent.type,
-      label: ent.label,
-      nowMs,
-    });
-  }
-
-  for (const ent of entities) {
-    if (ent.id === emailNode.id) continue;
-    repo.insertGraphEdge({
+  const nodes = entities.map((ent) => ({
+    id: ent.id,
+    type: ent.type,
+    label: ent.label,
+    nowMs,
+  }));
+  const edges = entities
+    .filter((ent) => ent.id !== emailNode.id)
+    .map((ent) => ({
       source: emailNode.id,
       target: ent.id,
       relation: `uses_${ent.type}`,
       voteId,
       nowMs,
-    });
+    }));
+
+  if (typeof repo.upsertGraphNodes === 'function') {
+    await repo.upsertGraphNodes(nodes);
+  } else {
+    for (const node of nodes) {
+      await repo.upsertGraphNode(node);
+    }
+  }
+
+  if (typeof repo.insertGraphEdges === 'function') {
+    await repo.insertGraphEdges(edges);
+  } else {
+    for (const edge of edges) {
+      await repo.insertGraphEdge(edge);
+    }
   }
 }
 
-export function buildAdminGraphView(repo) {
-  const { nodes, edges } = repo.getAllGraphData();
-  const votesData = repo.listVotes({ limit: 500 });
+export async function buildAdminGraphView(repo) {
+  const [{ nodes, edges }, votesData] = await Promise.all([
+    repo.getAllGraphData(),
+    repo.listVotes({ limit: 500 }),
+  ]);
   const voteByEmail = new Map();
   for (const v of votesData.items) {
     if (!voteByEmail.has(v.canonicalEmail)) {

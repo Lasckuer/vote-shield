@@ -1,0 +1,463 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createSupabaseRepo } from '../src/db-supabase.js';
+import { startServer } from '../src/server.js';
+import { solvePowSync } from '../src/engine/challenge.js';
+import { getExpectedJsOffsetMinutes } from '../src/engine/layers/geoEnv.js';
+
+// Minimal in-memory PostgREST-compatible mock for @supabase/supabase-js query builder
+function createMockSupabaseClient() {
+  const tables = {
+    settings: [],
+    challenges: [],
+    votes: [],
+    graph_nodes: [],
+    graph_edges: [],
+    admin_sessions: [],
+  };
+  const seq = { votes: 0, graph_edges: 0 };
+
+  function parseOrClause(expr) {
+    // Split top-level commas outside quotes and parentheses
+    const parts = [];
+    let buf = '';
+    let inQuotes = false;
+    let depth = 0;
+    for (let i = 0; i < expr.length; i++) {
+      const ch = expr[i];
+      if (ch === '"' && expr[i - 1] !== '\\') {
+        inQuotes = !inQuotes;
+        buf += ch;
+      } else if (!inQuotes && ch === '(') {
+        depth++;
+        buf += ch;
+      } else if (!inQuotes && ch === ')') {
+        depth--;
+        buf += ch;
+      } else if (!inQuotes && depth === 0 && ch === ',') {
+        parts.push(buf.trim());
+        buf = '';
+      } else {
+        buf += ch;
+      }
+    }
+    if (buf.trim()) parts.push(buf.trim());
+
+    return parts.map((part) => {
+      const firstDot = part.indexOf('.');
+      const col = part.slice(0, firstDot);
+      const rest = part.slice(firstDot + 1);
+      const secondDot = rest.indexOf('.');
+      const op = rest.slice(0, secondDot);
+      const rawVal = rest.slice(secondDot + 1);
+
+      const unquote = (s) => {
+        const trimmed = s.trim();
+        if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+          return trimmed.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+        }
+        return trimmed;
+      };
+
+      if (op === 'eq') {
+        const expected = unquote(rawVal);
+        return (row) => String(row[col] ?? '') === expected;
+      }
+      if (op === 'in') {
+        const inner = rawVal.slice(1, -1);
+        const vals = inner.split(',').map(unquote);
+        return (row) => row[col] !== null && row[col] !== undefined && vals.includes(String(row[col]));
+      }
+      if (op === 'ilike') {
+        const pattern = unquote(rawVal).replace(/^%|%$/g, '').toLowerCase();
+        return (row) => String(row[col] ?? '').toLowerCase().includes(pattern);
+      }
+      throw new Error(`Unsupported mock .or() op: ${op}`);
+    });
+  }
+
+  function makeQuery(tableName) {
+    const state = {
+      op: 'select',
+      selectCols: '*',
+      selectOpts: {},
+      payload: null,
+      upsertOpts: null,
+      filters: [],
+      orderBy: null,
+      limitCount: null,
+      rangeSpec: null,
+      singleMode: null,
+    };
+
+    const builder = {
+      select(cols = '*', opts = {}) {
+        if (state.op === 'select') {
+          state.selectCols = cols;
+          state.selectOpts = opts;
+        } else {
+          state.returningCols = cols;
+        }
+        return builder;
+      },
+      insert(rows) {
+        state.op = 'insert';
+        state.payload = Array.isArray(rows) ? rows : [rows];
+        return builder;
+      },
+      upsert(rows, opts = {}) {
+        state.op = 'upsert';
+        state.payload = Array.isArray(rows) ? rows : [rows];
+        state.upsertOpts = opts;
+        return builder;
+      },
+      update(patch) {
+        state.op = 'update';
+        state.payload = patch;
+        return builder;
+      },
+      delete() {
+        state.op = 'delete';
+        return builder;
+      },
+      eq(col, val) {
+        state.filters.push((r) => r[col] === val);
+        return builder;
+      },
+      neq(col, val) {
+        state.filters.push((r) => r[col] !== val);
+        return builder;
+      },
+      gte(col, val) {
+        state.filters.push((r) => r[col] >= val);
+        return builder;
+      },
+      lt(col, val) {
+        state.filters.push((r) => r[col] < val);
+        return builder;
+      },
+      is(col, val) {
+        state.filters.push((r) => (r[col] ?? null) === val);
+        return builder;
+      },
+      in(col, vals) {
+        state.filters.push((r) => vals.includes(r[col]));
+        return builder;
+      },
+      or(expr) {
+        const preds = parseOrClause(expr);
+        state.filters.push((r) => preds.some((fn) => fn(r)));
+        return builder;
+      },
+      order(col, { ascending = true } = {}) {
+        state.orderBy = { col, ascending };
+        return builder;
+      },
+      limit(n) {
+        state.limitCount = n;
+        return builder;
+      },
+      range(from, to) {
+        state.rangeSpec = { from, to };
+        return builder;
+      },
+      maybeSingle() {
+        state.singleMode = 'maybe';
+        return builder;
+      },
+      single() {
+        state.singleMode = 'single';
+        return builder;
+      },
+      then(resolve, reject) {
+        try {
+          resolve(execute());
+        } catch (err) {
+          reject(err);
+        }
+      },
+    };
+
+    function matches(row) {
+      return state.filters.every((fn) => fn(row));
+    }
+
+    function execute() {
+      const rows = tables[tableName];
+      if (!rows) return { data: null, error: { message: `Unknown table ${tableName}` } };
+
+      if (state.op === 'insert') {
+        const inserted = state.payload.map((item) => {
+          const clone = { ...item };
+          if ((tableName === 'votes' || tableName === 'graph_edges') && clone.id === undefined) {
+            seq[tableName] += 1;
+            clone.id = seq[tableName];
+          }
+          rows.push(clone);
+          return { ...clone };
+        });
+        if (state.singleMode === 'single') return { data: inserted[0], error: null };
+        return { data: inserted, error: null };
+      }
+
+      if (state.op === 'upsert') {
+        const conflictKey = state.upsertOpts?.onConflict || 'id';
+        const ignoreDuplicates = Boolean(state.upsertOpts?.ignoreDuplicates);
+        for (const item of state.payload) {
+          const idx = rows.findIndex((r) => r[conflictKey] === item[conflictKey]);
+          if (idx >= 0) {
+            if (!ignoreDuplicates) rows[idx] = { ...rows[idx], ...item };
+          } else {
+            rows.push({ ...item });
+          }
+        }
+        return { data: state.payload, error: null };
+      }
+
+      if (state.op === 'update') {
+        const updated = [];
+        for (const r of rows) {
+          if (matches(r)) {
+            Object.assign(r, state.payload);
+            updated.push({ ...r });
+          }
+        }
+        return { data: updated, error: null };
+      }
+
+      if (state.op === 'delete') {
+        const kept = [];
+        const removed = [];
+        for (const r of rows) {
+          if (matches(r)) removed.push(r);
+          else kept.push(r);
+        }
+        tables[tableName] = kept;
+        return { data: removed, error: null };
+      }
+
+      // select
+      let result = rows.filter(matches).map((r) => ({ ...r }));
+      const totalCount = result.length;
+
+      if (state.orderBy) {
+        const { col, ascending } = state.orderBy;
+        result.sort((a, b) => {
+          if (a[col] === b[col]) return 0;
+          return (a[col] > b[col] ? 1 : -1) * (ascending ? 1 : -1);
+        });
+      }
+      if (state.rangeSpec) {
+        result = result.slice(state.rangeSpec.from, state.rangeSpec.to + 1);
+      }
+      if (state.limitCount !== null) {
+        result = result.slice(0, state.limitCount);
+      }
+
+      if (state.selectOpts?.head) {
+        return { data: null, count: totalCount, error: null };
+      }
+      if (state.singleMode === 'maybe') {
+        return { data: result[0] || null, error: null };
+      }
+      if (state.singleMode === 'single') {
+        if (!result[0]) return { data: null, error: { message: 'No rows found' } };
+        return { data: result[0], error: null };
+      }
+      return {
+        data: result,
+        count: state.selectOpts?.count === 'exact' ? totalCount : undefined,
+        error: null,
+      };
+    }
+
+    return builder;
+  }
+
+  return {
+    tables,
+    from: (tableName) => makeQuery(tableName),
+  };
+}
+
+const mockDnsOk = {
+  resolveMx: async () => [{ exchange: 'mx.example.com', priority: 10 }],
+  resolve4: async () => ['93.184.216.34'],
+};
+
+function extractCookieHeader(res) {
+  const setCookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+  return setCookies.map((c) => c.split(';')[0]).join('; ');
+}
+
+test('Supabase repository adapter works end-to-end with Express API, graph, search, and reset', async () => {
+  const mockClient = createMockSupabaseClient();
+  const repo = createSupabaseRepo({ client: mockClient });
+  assert.equal(repo.backend, 'supabase');
+
+  const srv = await startServer({
+    port: 0,
+    repo,
+    adminPassword: 'supa-admin-password',
+    dnsResolver: mockDnsOk,
+  });
+
+  try {
+    // 1. Health reports supabase storage
+    const health = await (await fetch(`${srv.url}/api/health`)).json();
+    assert.deepEqual(health, { ok: true, storage: 'supabase' });
+
+    // 2. Settings read/save
+    const saved = await repo.saveSettings({ powDifficulty: 2 });
+    assert.equal(saved.powDifficulty, 2);
+
+    // 3. Challenge + valid vote
+    const headers = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Accept-Language': 'ru-RU,ru;q=0.9',
+      'Sec-Fetch-Site': 'same-origin',
+      'Sec-Fetch-Mode': 'cors',
+      'X-Forwarded-For': '198.18.42.10',
+      'X-Vercel-IP-Country': 'RU',
+      'X-Vercel-IP-Timezone': 'Europe/Moscow',
+    };
+
+    const chRes = await fetch(`${srv.url}/api/challenge`, { headers });
+    assert.equal(chRes.status, 200);
+    const cookie = extractCookieHeader(chRes);
+    const ch = await chRes.json();
+
+    const tz = 'Europe/Moscow';
+    const payload = {
+      email: 'supa.voter@example.com',
+      website: '',
+      challenge: { nonce: ch.nonce, sig: ch.sig, solution: solvePowSync(ch.nonce, ch.difficulty) },
+      fingerprint: {
+        canvasHash: 'supa_canvas_1',
+        webgl: { supported: true, vendor: 'NVIDIA', renderer: 'ANGLE (NVIDIA RTX)', hash: 'supa_webgl_1' },
+        audioHash: 'supa_audio_1',
+        fontsCount: 20,
+        fontsHash: 'supa_fonts_1',
+        hardware: { cores: 8, memory: 16, platform: 'Win32', maxTouchPoints: 0 },
+        screen: { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24, pixelRatio: 1 },
+        automation: { webdriver: false, botGlobals: [], zeroOuterDimensions: false, languagesEmpty: false, tamperedPrototypes: false },
+      },
+      storage: {
+        localStorageId: 'supa_st_1',
+        sessionStorageId: 'supa_st_1',
+        indexedDbId: 'supa_st_1',
+        cacheId: 'supa_st_1',
+        restoredFromBackup: null,
+        storageBlocked: false,
+        quotaBytes: 4_000_000_000,
+        incognitoSuspected: false,
+      },
+      geoEnv: {
+        timezone: tz,
+        timezoneOffset: getExpectedJsOffsetMinutes(tz),
+        language: 'ru-RU',
+        languages: ['ru-RU', 'ru'],
+        webrtc: { supported: true, localIps: [], publicIps: [], candidateTypes: ['host'] },
+      },
+      behavior: {
+        dwellTimeMs: 4200,
+        interactionTimeMs: 2800,
+        mouseMoves: 30,
+        mousePathLength: 520,
+        mouseStraightness: 0.74,
+        mouseSpeedStdDev: 0.35,
+        touchEvents: 0,
+        keystrokes: 16,
+        keyDwellMeanMs: 90,
+        keyFlightMeanMs: 140,
+        keyFlightStdDev: 35,
+        pasted: false,
+        focusCount: 1,
+        clickTrusted: true,
+        submitTrusted: true,
+      },
+    };
+
+    const voteRes = await fetch(`${srv.url}/api/vote`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(voteRes.status, 200);
+
+    // 4. Replay of same device + storage from new email gets caught via Supabase queries
+    const ch2Res = await fetch(`${srv.url}/api/challenge`, {
+      headers: { ...headers, 'X-Forwarded-For': '198.18.42.11' },
+    });
+    const ch2 = await ch2Res.json();
+    await fetch(`${srv.url}/api/vote`, {
+      method: 'POST',
+      headers: { ...headers, 'X-Forwarded-For': '198.18.42.11', 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        ...payload,
+        email: 'supa.voter2@example.com',
+        challenge: { nonce: ch2.nonce, sig: ch2.sig, solution: solvePowSync(ch2.nonce, ch2.difficulty) },
+      }),
+    });
+
+    // 5. Admin login, stats, search with special chars, detail, graph, reset
+    const loginRes = await fetch(`${srv.url}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'supa-admin-password' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const adminCookie = extractCookieHeader(loginRes);
+
+    const stats = await (await fetch(`${srv.url}/api/admin/stats`, { headers: { Cookie: adminCookie } })).json();
+    assert.equal(stats.stats.totalAttempts, 2);
+    assert.equal(stats.stats.accepted, 1);
+    assert.equal(stats.stats.silentBlocked, 1);
+
+    const searchRes = await fetch(
+      `${srv.url}/api/admin/attempts?search=${encodeURIComponent('supa.voter2,()*"')}`,
+      { headers: { Cookie: adminCookie } }
+    );
+    assert.equal(searchRes.status, 200);
+    const searchData = await searchRes.json();
+    assert.equal(searchData.total, 1);
+    assert.equal(searchData.items[0].rawEmail, 'supa.voter2@example.com');
+
+    const graph = await (await fetch(`${srv.url}/api/admin/graph`, { headers: { Cookie: adminCookie } })).json();
+    assert.ok(graph.nodes.length >= 4);
+    assert.ok(graph.sharedHubs.length >= 1);
+
+    const resetRes = await fetch(`${srv.url}/api/admin/reset`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(resetRes.status, 200);
+
+    const afterReset = await (await fetch(`${srv.url}/api/admin/attempts`, { headers: { Cookie: adminCookie } })).json();
+    assert.equal(afterReset.total, 0);
+  } finally {
+    await new Promise((resolve) => srv.server.close(resolve));
+    await repo.close();
+  }
+});
+
+test('Vercel runtime without Supabase env vars returns HTTP 503 JSON instead of crashing on read-only FS', async () => {
+  const prevVercel = process.env.VERCEL;
+  process.env.VERCEL = '1';
+  let srv;
+  try {
+    srv = await startServer({ port: 0, supabaseUrl: '', supabaseKey: '' });
+    const healthRes = await fetch(`${srv.url}/api/health`);
+    assert.equal(healthRes.status, 503);
+    const healthBody = await healthRes.json();
+    assert.equal(healthBody.ok, false);
+    assert.equal(healthBody.storage, 'unconfigured');
+
+    const chRes = await fetch(`${srv.url}/api/challenge`);
+    assert.equal(chRes.status, 503);
+  } finally {
+    if (srv) await new Promise((resolve) => srv.server.close(resolve));
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+  }
+});

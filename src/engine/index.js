@@ -65,10 +65,12 @@ export async function evaluateVoteAttempt({
 }) {
   const layerCfg = settings.layers || {};
 
-  // Execute all 6 layers (preserving inter-layer context for geoEnv & emailGraph)
-  const networkRaw = await runNetworkLayer({ req, body, repo, settings, secretKey });
-  const fingerprintRaw = runFingerprintLayer({ body, req, repo });
-  const storageRaw = runStorageLayer({ req, body, repo, secretKey, issuedCookieId });
+  // Execute independent layers in parallel (preserving inter-layer context for geoEnv & emailGraph)
+  const [networkRaw, fingerprintRaw, storageRaw] = await Promise.all([
+    runNetworkLayer({ req, body, repo, settings, secretKey }),
+    runFingerprintLayer({ body, req, repo }),
+    runStorageLayer({ req, body, repo, secretKey, issuedCookieId }),
+  ]);
   const geoEnvRaw = runGeoEnvLayer({ req, body, networkContext: networkRaw.context, settings });
   const behaviorRaw = runBehaviorLayer({ body });
   const emailGraphRaw = await runEmailGraphLayer({
@@ -183,11 +185,11 @@ export async function evaluateVoteAttempt({
     },
   };
 
-  const voteId = repo.insertVote(voteRecord);
+  const voteId = await repo.insertVote(voteRecord);
 
   // Record relation graph nodes & edges for valid emails
   if (parsedEmail.valid && emailGraphRaw.context.entities.length > 0) {
-    recordGraphForVote(repo, voteId, emailGraphRaw.context.entities, nowMs);
+    await recordGraphForVote(repo, voteId, emailGraphRaw.context.entities, nowMs);
   }
 
   return {

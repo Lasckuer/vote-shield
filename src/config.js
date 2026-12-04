@@ -73,6 +73,16 @@ export function getEnvConfig(overrides = {}) {
     port: Number(overrides.port ?? process.env.PORT ?? 3456),
     host: overrides.host ?? process.env.HOST ?? '127.0.0.1',
     dbPath: overrides.dbPath ?? process.env.DB_PATH ?? path.join(ROOT_DIR, 'data', 'voteshield.db'),
+    supabaseUrl:
+      overrides.supabaseUrl ??
+      process.env.SUPABASE_URL ??
+      process.env.NEXT_PUBLIC_SUPABASE_URL ??
+      '',
+    supabaseKey:
+      overrides.supabaseKey ??
+      process.env.SUPABASE_SERVICE_ROLE_KEY ??
+      process.env.SUPABASE_SECRET_KEY ??
+      '',
     adminPassword: overrides.adminPassword ?? process.env.ADMIN_PASSWORD ?? 'admin123',
     secretKey:
       overrides.secretKey ??

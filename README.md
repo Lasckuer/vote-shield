@@ -54,8 +54,19 @@ npm test
 ## Переменные окружения
 | Переменная | По умолчанию | Описание |
 |---|---|---|
-| `PORT` | `3456` | Порт HTTP-сервера |
-| `HOST` | `127.0.0.1` | Хост привязки |
+| `SUPABASE_URL` | *(пусто)* | URL проекта Supabase (`https://<ref>.supabase.co`). Если заданы `SUPABASE_URL` и `SUPABASE_SERVICE_ROLE_KEY`, используется Supabase вместо локального SQLite |
+| `SUPABASE_SERVICE_ROLE_KEY` | *(пусто)* | Серверный ключ Supabase (`service_role` или `sb_secret_...`, также поддерживается `SUPABASE_SECRET_KEY`) |
 | `ADMIN_PASSWORD` | `admin123` | Пароль входа в веб-админку |
-| `DB_PATH` | `./data/voteshield.db` | Путь к базе SQLite |
 | `SECRET_KEY` | локальный ключ | Секрет HMAC-подписи cookie и PoW-челленджей |
+| `PORT` | `3456` | Порт HTTP-сервера (для локального запуска) |
+| `HOST` | `127.0.0.1` | Хост привязки (для локального запуска) |
+| `DB_PATH` | `./data/voteshield.db` | Путь к базе SQLite (если Supabase не настроен) |
+
+## Деплой на Vercel + Supabase
+1. Создайте проект в [Supabase](https://supabase.com/) и выполните SQL-скрипт из `supabase/schema.sql` в **SQL Editor** (создаст таблицы, индексы и включит RLS).
+2. В настройках проекта **Vercel → Settings → Environment Variables** добавьте:
+   - `SUPABASE_URL` — Project URL из Supabase (`Settings → API`)
+   - `SUPABASE_SERVICE_ROLE_KEY` — серверный ключ `service_role` / `secret` из Supabase (`Settings → API`)
+   - `ADMIN_PASSWORD` — надёжный пароль для `/admin`
+   - `SECRET_KEY` — случайная секретная строка (например, 32+ символа)
+3. Перезапустите деплой в Vercel. Проверьте работу бэкенда по адресу `/api/health` (должно вернуть `{"ok":true,"storage":"supabase"}`).

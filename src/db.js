@@ -1,9 +1,30 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { createRequire } from 'node:module';
 import { DEFAULT_SETTINGS } from './config.js';
+import { hydrateVoteRow, mergeSettings, summarizeVoteStats } from './db-helpers.js';
+import { createSupabaseRepo } from './db-supabase.js';
 
-export function initDatabase(dbPath) {
+const require = createRequire(import.meta.url);
+
+export { createSupabaseRepo };
+
+export function initDatabase(optionsOrPath) {
+  if (optionsOrPath && typeof optionsOrPath === 'object') {
+    if (optionsOrPath.supabaseUrl && optionsOrPath.supabaseKey) {
+      return createSupabaseRepo({
+        supabaseUrl: optionsOrPath.supabaseUrl,
+        supabaseKey: optionsOrPath.supabaseKey,
+      });
+    }
+    return initSqliteDatabase(optionsOrPath.dbPath);
+  }
+  return initSqliteDatabase(optionsOrPath);
+}
+
+export function initSqliteDatabase(dbPath) {
+  const { DatabaseSync } = require('node:sqlite');
+
   if (dbPath !== ':memory:') {
     const dir = path.dirname(dbPath);
     fs.mkdirSync(dir, { recursive: true });
@@ -105,32 +126,16 @@ export function initDatabase(dbPath) {
   return createDbRepo(db);
 }
 
-function mergeSettings(stored) {
-  const merged = {
-    ...DEFAULT_SETTINGS,
-    ...stored,
-    layers: { ...DEFAULT_SETTINGS.layers },
-  };
-  if (stored && stored.layers) {
-    for (const [layerId, defaults] of Object.entries(DEFAULT_SETTINGS.layers)) {
-      merged.layers[layerId] = {
-        ...defaults,
-        ...(stored.layers[layerId] || {}),
-      };
-    }
-  }
-  return merged;
-}
-
 export function createDbRepo(db) {
   return {
+    backend: 'sqlite',
     db,
 
-    close() {
+    async close() {
       db.close();
     },
 
-    getSettings() {
+    async getSettings() {
       const row = db.prepare('SELECT value FROM settings WHERE key = ?').get('app_settings');
       if (!row) return mergeSettings({});
       try {
@@ -140,8 +145,8 @@ export function createDbRepo(db) {
       }
     },
 
-    saveSettings(partial) {
-      const current = this.getSettings();
+    async saveSettings(partial) {
+      const current = await this.getSettings();
       const next = mergeSettings({
         ...current,
         ...partial,
@@ -157,13 +162,13 @@ export function createDbRepo(db) {
       return next;
     },
 
-    insertChallenge({ nonce, ip, difficulty, createdAt, expiresAt }) {
+    async insertChallenge({ nonce, ip, difficulty, createdAt, expiresAt }) {
       db.prepare(
         'INSERT INTO challenges (nonce, ip, difficulty, created_at, expires_at, used_at) VALUES (?, ?, ?, ?, ?, NULL)'
       ).run(nonce, ip, difficulty, createdAt, expiresAt);
     },
 
-    consumeChallenge(nonce) {
+    async consumeChallenge(nonce) {
       const row = db.prepare('SELECT * FROM challenges WHERE nonce = ?').get(nonce);
       if (!row) return { status: 'missing', row: null };
       if (row.used_at !== null) return { status: 'reused', row };
@@ -173,33 +178,33 @@ export function createDbRepo(db) {
       return { status: 'ok', row };
     },
 
-    pruneChallenges() {
+    async pruneChallenges() {
       const cutoff = Date.now() - 10 * 60 * 1000;
       db.prepare('DELETE FROM challenges WHERE expires_at < ?').run(cutoff);
     },
 
-    countRecentVotesByIp(ip, sinceMs) {
+    async countRecentVotesByIp(ip, sinceMs) {
       const row = db
         .prepare('SELECT COUNT(*) AS cnt FROM votes WHERE ip = ? AND created_at_ms >= ?')
         .get(ip, sinceMs);
       return Number(row?.cnt || 0);
     },
 
-    countRecentVotesBySubnet(subnet, sinceMs) {
+    async countRecentVotesBySubnet(subnet, sinceMs) {
       const row = db
         .prepare('SELECT COUNT(*) AS cnt FROM votes WHERE subnet = ? AND created_at_ms >= ?')
         .get(subnet, sinceMs);
       return Number(row?.cnt || 0);
     },
 
-    findVotesByDeviceHash(deviceHash) {
+    async findVotesByDeviceHash(deviceHash) {
       if (!deviceHash) return [];
       return db
         .prepare('SELECT id, raw_email, canonical_email, ip, verdict, created_at FROM votes WHERE device_hash = ? ORDER BY id DESC LIMIT 20')
         .all(deviceHash);
     },
 
-    findVotesByHardwareSignals({ canvasHash, webglHash, audioHash }) {
+    async findVotesByHardwareSignals({ canvasHash, webglHash, audioHash }) {
       const conditions = [];
       const params = [];
       if (canvasHash) {
@@ -223,7 +228,7 @@ export function createDbRepo(db) {
         .all(...params);
     },
 
-    findVotesByStorageTokens(tokens) {
+    async findVotesByStorageTokens(tokens) {
       const unique = [...new Set(tokens.filter(Boolean))];
       if (unique.length === 0) return [];
       const placeholders = unique.map(() => '?').join(', ');
@@ -237,14 +242,14 @@ export function createDbRepo(db) {
         .all(...unique, ...unique);
     },
 
-    findVotesByCanonicalEmail(canonicalEmail) {
+    async findVotesByCanonicalEmail(canonicalEmail) {
       if (!canonicalEmail) return [];
       return db
         .prepare('SELECT id, raw_email, canonical_email, ip, verdict, created_at FROM votes WHERE canonical_email = ? ORDER BY id DESC LIMIT 20')
         .all(canonicalEmail);
     },
 
-    findVotesByPrefixPattern(prefixPattern) {
+    async findVotesByPrefixPattern(prefixPattern) {
       if (!prefixPattern) return [];
       return db
         .prepare(
@@ -253,14 +258,14 @@ export function createDbRepo(db) {
         .all(prefixPattern);
     },
 
-    findVotesByIp(ip) {
+    async findVotesByIp(ip) {
       if (!ip) return [];
       return db
         .prepare('SELECT id, raw_email, canonical_email, device_hash, verdict, created_at FROM votes WHERE ip = ? ORDER BY id DESC LIMIT 25')
         .all(ip);
     },
 
-    insertVote(vote) {
+    async insertVote(vote) {
       const stmt = db.prepare(`
         INSERT INTO votes (
           created_at, created_at_ms, raw_email, canonical_email, email_domain, email_prefix_pattern,
@@ -299,19 +304,37 @@ export function createDbRepo(db) {
       return Number(res.lastInsertRowid);
     },
 
-    upsertGraphNode({ id, type, label, nowMs }) {
+    async upsertGraphNode({ id, type, label, nowMs }) {
       db.prepare(
         'INSERT OR IGNORE INTO graph_nodes (id, type, label, first_seen_ms) VALUES (?, ?, ?, ?)'
       ).run(id, type, label, nowMs);
     },
 
-    insertGraphEdge({ source, target, relation, voteId, nowMs }) {
+    async upsertGraphNodes(nodes) {
+      const stmt = db.prepare(
+        'INSERT OR IGNORE INTO graph_nodes (id, type, label, first_seen_ms) VALUES (?, ?, ?, ?)'
+      );
+      for (const n of nodes) {
+        stmt.run(n.id, n.type, n.label, n.nowMs);
+      }
+    },
+
+    async insertGraphEdge({ source, target, relation, voteId, nowMs }) {
       db.prepare(
         'INSERT INTO graph_edges (source, target, relation, vote_id, created_at_ms) VALUES (?, ?, ?, ?, ?)'
       ).run(source, target, relation, voteId, nowMs);
     },
 
-    getAllGraphData() {
+    async insertGraphEdges(edges) {
+      const stmt = db.prepare(
+        'INSERT INTO graph_edges (source, target, relation, vote_id, created_at_ms) VALUES (?, ?, ?, ?, ?)'
+      );
+      for (const e of edges) {
+        stmt.run(e.source, e.target, e.relation, e.voteId, e.nowMs);
+      }
+    },
+
+    async getAllGraphData() {
       const nodes = db.prepare('SELECT id, type, label, first_seen_ms FROM graph_nodes ORDER BY first_seen_ms DESC').all();
       const edges = db
         .prepare('SELECT id, source, target, relation, vote_id, created_at_ms FROM graph_edges ORDER BY id DESC LIMIT 2500')
@@ -319,7 +342,7 @@ export function createDbRepo(db) {
       return { nodes, edges };
     },
 
-    listVotes({ verdict = 'all', layer = 'all', search = '', limit = 100, offset = 0 } = {}) {
+    async listVotes({ verdict = 'all', layer = 'all', search = '', limit = 100, offset = 0 } = {}) {
       const where = [];
       const params = [];
 
@@ -355,86 +378,17 @@ export function createDbRepo(db) {
       };
     },
 
-    getVoteById(id) {
+    async getVoteById(id) {
       const row = db.prepare('SELECT * FROM votes WHERE id = ?').get(id);
       return row ? hydrateVoteRow(row) : null;
     },
 
-    getStats() {
+    async getStats() {
       const rows = db.prepare('SELECT verdict, risk_score, primary_blocking_layer, layer_results_json FROM votes').all();
-      const summary = {
-        totalAttempts: rows.length,
-        accepted: 0,
-        flagged: 0,
-        silentBlocked: 0,
-        hardBlocked: 0,
-        totalBlocked: 0,
-        avgRiskScore: 0,
-        blockingLayerCounts: {},
-        layerFailCounts: {},
-        layerPassCounts: {},
-        topFailedChecks: {},
-      };
-
-      let riskSum = 0;
-      for (const r of rows) {
-        riskSum += Number(r.risk_score || 0);
-        if (r.verdict === 'accepted') summary.accepted++;
-        else if (r.verdict === 'flagged') summary.flagged++;
-        else if (r.verdict === 'silent_blocked') {
-          summary.silentBlocked++;
-          summary.totalBlocked++;
-        } else if (r.verdict === 'hard_blocked') {
-          summary.hardBlocked++;
-          summary.totalBlocked++;
-        }
-
-        if (r.primary_blocking_layer) {
-          summary.blockingLayerCounts[r.primary_blocking_layer] =
-            (summary.blockingLayerCounts[r.primary_blocking_layer] || 0) + 1;
-        }
-
-        try {
-          const layers = JSON.parse(r.layer_results_json);
-          for (const lr of layers) {
-            if (lr.status === 'failed') {
-              summary.layerFailCounts[lr.id] = (summary.layerFailCounts[lr.id] || 0) + 1;
-            } else if (lr.status === 'passed') {
-              summary.layerPassCounts[lr.id] = (summary.layerPassCounts[lr.id] || 0) + 1;
-            }
-            for (const chk of lr.checks || []) {
-              if (chk.status === 'fail' || chk.status === 'warn') {
-                const key = `${lr.id}:${chk.id}`;
-                if (!summary.topFailedChecks[key]) {
-                  summary.topFailedChecks[key] = {
-                    layerId: lr.id,
-                    checkId: chk.id,
-                    title: chk.title,
-                    count: 0,
-                    failCount: 0,
-                    warnCount: 0,
-                  };
-                }
-                summary.topFailedChecks[key].count++;
-                if (chk.status === 'fail') summary.topFailedChecks[key].failCount++;
-                else summary.topFailedChecks[key].warnCount++;
-              }
-            }
-          }
-        } catch {
-          // ignore malformed historical row
-        }
-      }
-
-      summary.avgRiskScore = rows.length ? Math.round((riskSum / rows.length) * 10) / 10 : 0;
-      summary.topFailedChecksList = Object.values(summary.topFailedChecks)
-        .sort((a, b) => b.failCount - a.failCount || b.count - a.count)
-        .slice(0, 12);
-      delete summary.topFailedChecks;
-      return summary;
+      return summarizeVoteStats(rows);
     },
 
-    createAdminSession(token, ttlMs = 24 * 60 * 60 * 1000) {
+    async createAdminSession(token, ttlMs = 24 * 60 * 60 * 1000) {
       const now = Date.now();
       db.prepare('DELETE FROM admin_sessions WHERE expires_at_ms < ?').run(now);
       db.prepare('INSERT INTO admin_sessions (token, created_at_ms, expires_at_ms) VALUES (?, ?, ?)').run(
@@ -444,7 +398,7 @@ export function createDbRepo(db) {
       );
     },
 
-    verifyAdminSession(token) {
+    async verifyAdminSession(token) {
       if (!token) return false;
       const row = db.prepare('SELECT expires_at_ms FROM admin_sessions WHERE token = ?').get(token);
       if (!row) return false;
@@ -455,55 +409,13 @@ export function createDbRepo(db) {
       return true;
     },
 
-    deleteAdminSession(token) {
+    async deleteAdminSession(token) {
       if (!token) return;
       db.prepare('DELETE FROM admin_sessions WHERE token = ?').run(token);
     },
 
-    resetAllVoteData() {
+    async resetAllVoteData() {
       db.exec('DELETE FROM graph_edges; DELETE FROM graph_nodes; DELETE FROM votes; DELETE FROM challenges;');
     },
-  };
-}
-
-function hydrateVoteRow(row) {
-  let layerResults = [];
-  let telemetry = {};
-  try {
-    layerResults = JSON.parse(row.layer_results_json);
-  } catch {
-    layerResults = [];
-  }
-  try {
-    telemetry = JSON.parse(row.telemetry_json);
-  } catch {
-    telemetry = {};
-  }
-  return {
-    id: row.id,
-    createdAt: row.created_at,
-    createdAtMs: row.created_at_ms,
-    rawEmail: row.raw_email,
-    canonicalEmail: row.canonical_email,
-    emailDomain: row.email_domain,
-    emailPrefixPattern: row.email_prefix_pattern,
-    ip: row.ip,
-    subnet: row.subnet,
-    deviceHash: row.device_hash,
-    canvasHash: row.canvas_hash,
-    webglHash: row.webgl_hash,
-    audioHash: row.audio_hash,
-    storageToken: row.storage_token,
-    cookieToken: row.cookie_token,
-    verdict: row.verdict,
-    userVisibleResult: row.user_visible_result,
-    riskScore: row.risk_score,
-    riskThreshold: row.risk_threshold,
-    primaryBlockingLayer: row.primary_blocking_layer,
-    blockingReason: row.blocking_reason,
-    passedLayers: row.passed_layers,
-    failedLayers: row.failed_layers,
-    layerResults,
-    telemetry,
   };
 }

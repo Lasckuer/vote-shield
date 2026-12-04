@@ -9,10 +9,22 @@ import { createAdminRouter } from './routes/admin.js';
 
 export function createApp(overrides = {}) {
   const cfg = getEnvConfig(overrides);
-  const repo = overrides.repo || initDatabase(cfg.dbPath);
+  const hasSupabase = Boolean(cfg.supabaseUrl && cfg.supabaseKey);
+  const isVercelWithoutSupabase = Boolean(process.env.VERCEL) && !overrides.repo && !hasSupabase;
+
+  const repo =
+    overrides.repo ||
+    (isVercelWithoutSupabase
+      ? null
+      : initDatabase(
+          hasSupabase
+            ? { supabaseUrl: cfg.supabaseUrl, supabaseKey: cfg.supabaseKey }
+            : { dbPath: cfg.dbPath }
+        ));
 
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
 
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -28,15 +40,36 @@ export function createApp(overrides = {}) {
   app.use(express.json({ limit: '256kb' }));
   app.use(cookieParser());
 
-  app.use('/api', createVoteRouter({ repo, secretKey: cfg.secretKey, dnsResolver: overrides.dnsResolver }));
-  app.use(
-    '/api/admin',
-    createAdminRouter({
-      repo,
-      adminPassword: cfg.adminPassword,
-      autoAdminToken: cfg.autoAdminToken,
-    })
-  );
+  app.get('/api/health', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!repo) {
+      return res.status(503).json({
+        ok: false,
+        storage: 'unconfigured',
+        error: 'Supabase не настроен: задайте SUPABASE_URL и SUPABASE_SERVICE_ROLE_KEY в переменных окружения.',
+      });
+    }
+    return res.json({ ok: true, storage: repo.backend || 'custom' });
+  });
+
+  if (!repo) {
+    app.use('/api', (req, res) => {
+      res.status(503).json({
+        ok: false,
+        error: 'Supabase не настроен: задайте SUPABASE_URL и SUPABASE_SERVICE_ROLE_KEY в переменных окружения Vercel.',
+      });
+    });
+  } else {
+    app.use('/api', createVoteRouter({ repo, secretKey: cfg.secretKey, dnsResolver: overrides.dnsResolver }));
+    app.use(
+      '/api/admin',
+      createAdminRouter({
+        repo,
+        adminPassword: cfg.adminPassword,
+        autoAdminToken: cfg.autoAdminToken,
+      })
+    );
+  }
 
   const publicDir = path.join(ROOT_DIR, 'public');
   app.use(express.static(publicDir, { extensions: ['html'] }));
@@ -90,7 +123,7 @@ const isDirectRun =
 if (isDirectRun) {
   startServer()
     .then(({ url, config }) => {
-      console.log(`VoteShield запущен:`);
+      console.log(`VoteShield запущен (${config.supabaseUrl && config.supabaseKey ? 'Supabase' : 'SQLite'}):`);
       console.log(`  Страница голосования: ${url}/`);
       console.log(`  Веб-панель админа:    ${url}/admin  (пароль по умолчанию: ${config.adminPassword})`);
     })

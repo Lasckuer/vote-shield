@@ -7,6 +7,10 @@ import { evaluateVoteAttempt } from '../engine/index.js';
 export function createVoteRouter({ repo, secretKey, dnsResolver }) {
   const router = express.Router();
 
+  function isHttpsRequest(req) {
+    return Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https');
+  }
+
   function ensureClientCookie(req, res) {
     const existing = verifyCookieToken(req.cookies?.vs_cid, secretKey);
     if (existing.valid) return { id: existing.id, isNew: false };
@@ -15,28 +19,33 @@ export function createVoteRouter({ repo, secretKey, dnsResolver }) {
     res.cookie('vs_cid', signed, {
       httpOnly: true,
       sameSite: 'lax',
+      secure: isHttpsRequest(req),
       maxAge: 365 * 24 * 60 * 60 * 1000,
       path: '/',
     });
     return { id: newId, isNew: true };
   }
 
-  router.get('/challenge', (req, res) => {
-    const settings = repo.getSettings();
-    const net = extractClientIp(req, settings.trustProxyHeaders);
-    ensureClientCookie(req, res);
-    const challenge = issueChallenge(repo, {
-      ip: net.ip,
-      difficulty: Number(settings.powDifficulty ?? 3),
-      secretKey,
-    });
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({
-      nonce: challenge.nonce,
-      sig: challenge.sig,
-      difficulty: challenge.difficulty,
-      expiresAt: challenge.expiresAt,
-    });
+  router.get('/challenge', async (req, res, next) => {
+    try {
+      const settings = await repo.getSettings();
+      const net = extractClientIp(req, settings.trustProxyHeaders);
+      ensureClientCookie(req, res);
+      const challenge = await issueChallenge(repo, {
+        ip: net.ip,
+        difficulty: Number(settings.powDifficulty ?? 3),
+        secretKey,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        nonce: challenge.nonce,
+        sig: challenge.sig,
+        difficulty: challenge.difficulty,
+        expiresAt: challenge.expiresAt,
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.post('/vote', async (req, res, next) => {
@@ -50,7 +59,7 @@ export function createVoteRouter({ repo, secretKey, dnsResolver }) {
         });
       }
 
-      const settings = repo.getSettings();
+      const settings = await repo.getSettings();
       // Ensure HttpOnly tracking cookie is persisted on the client and linked to this vote record
       const cookieInfo = ensureClientCookie(req, res);
 
